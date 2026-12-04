@@ -1,0 +1,80 @@
+[package]
+name = "jayos-localsend"
+description = "LocalSend for the JayOS shell: the LocalSend v2 protocol, spoken by the command the shell runs to find devices nearby, receive from them, send to them and share files to a browser"
+# VERSION, written out; tests/shell/test-packaging.sh holds this, VERSION and
+# packaging/arch/PKGBUILD's pkgver to each other.
+version = "1.0.0"
+edition = "2021"
+# The highest floor anything here declares or needs, which is what sets it:
+# the program's own src/support/sha256.rs, whose `<[T]>::as_chunks_mut` is
+# stable from 1.88, ahead of ureq 3.5's 1.85, the highest any dependency
+# declares at its newest release. The MSRV-aware resolver picks the newest
+# version of each dependency whose floor is not above this one, so a floor
+# below the newest releases' is a lock of older ones, and the same resolver is
+# why a dependency whose next release raises its floor cannot break the build
+# `--locked` promises. Arch's rust and the rustup toolchain JayOS's bootstrap
+# selects are both above it, and JayOS's workspace, which built this before
+# the move, was at 1.89.
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/Jadocee/jayos-localsend"
+resolver = "3"
+
+# The versions JayOS's workspace resolved for the program when it moved, which
+# are jayos-todoist's too. libc for the sockets the standard library will not
+# make -- the multicast group joined between socket() and bind(), and a port
+# asked for with SO_REUSEADDR -- and for `paths`' runtime directory, logind's
+# /run/user/<euid>; ureq with rustls and gzip and no default features, as
+# JayOS's workspace had it, so the client is Rust throughout and links no TLS
+# library -- packaging/steps.sh's check holds the release binary to linking
+# nothing depends= does not install -- and so it asks a peer for what it
+# asked for there, gzip among it. serde_json without `preserve_order`, as
+# there: the program writes its ordered objects through a type of its own and
+# leaves the rest to sort, and a feature that kept every map's order would
+# change the order of every state.json it writes.
+#
+# UREQ IS PINNED EXACTLY. A peer that announces https is reached through a
+# connector of this program's own, which holds the peer to the certificate it
+# announced and presents this machine's: ureq's TlsConfig takes a client
+# certificate, but has no room for a verifier of the caller's own, and the
+# pin is one. The connector is built on ureq's `unversioned::transport` API,
+# which ureq exempts from semver and may change in any minor release. A
+# caret requirement would let `cargo update` take a ureq whose transport API
+# moved, and the build would break, or keep building around a change in what
+# a connector is handed. Moving to another ureq is a decision, made here, with
+# that API read again.
+#
+# rustls is the version Cargo.lock holds for ureq, named directly because the
+# connector builds its own ClientConfig and verifier; without default
+# features, which would add aws-lc-rs, and with exactly the features ureq
+# already builds it with, so there is one build of it and not two. rcgen makes
+# the certificate this program presents to an https peer, in memory, as a run
+# starts to need one: without default features, with ring alone for its
+# crypto, the provider rustls already builds, and no PEM, since nothing is
+# written out. Its ring feature names x509-parser weakly, `x509-parser?/verify`,
+# and Cargo writes a crate named that way into Cargo.lock though nothing turns
+# it on: x509-parser and the crates under it are listed there, and fetched,
+# and never built, as cookie_store and its crates are through ureq's json.
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+libc = "0.2.191"
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls", "json", "gzip"] }
+rustls = { version = "0.23.47", default-features = false, features = ["logging", "std", "tls12", "ring"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# JayOS's release profile when this lived there: fat LTO, one codegen unit and
+# panic = "abort", for a command the shell runs on every poll of its page and
+# whose reason to be Rust was starting fast.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,473 @@
+#!/usr/bin/env bash
+#
+# The daemon, discover, send and share, run against each other: the protocol
+# end to end, over loopback, in a network of the suite's own.
+#
+#   tests/shell/test-loopback.sh
+#
+# Runs the program in JAYOS_LOCALSEND_BIN_DIR, or target/release, or
+# target/debug, the first that holds it, as tests/shell/test-cli.sh does.
+#
+# WHAT IT RUNS
+#
+# A daemon alone, started bare as JayOS's island starts it: the port it takes
+# and says, `port-free` and `pgrep -f "jayos-localsend daemon"` as
+# localsend-setup.sh and the doctor ask after it, `status`, and the device it
+# says it is. Then two daemons on one network, which find each other by
+# multicast and register with each other over HTTP; `discover`, as a third
+# device, listing both; `send` from one to the other, refused for a PIN,
+# accepted and declined through the decision file as the island writes it,
+# with a checksum, a file three chunks long, and a name already taken; and
+# `share`, the page, `prepare-download`, a download and `unshare`, against the
+# daemon serving them; and an announcement neither daemon can register with,
+# from a stand-in listening on the group's own address, which their answers
+# reach only if they are sent to the group. What each prints, and each file
+# under $RUN/localsend that JayOS's island and doctor read, is held to
+# contract/.
+#
+# A NETWORK OF ITS OWN. The daemon joins 224.0.0.167 and announces the machine
+# there, and discover's subnet scan probes the networks it is on: run on the
+# build machine's network, a suite would announce itself to the LAN and be
+# answered by any LocalSend app on it. So everything here runs in a user,
+# network, UTS and PID namespace made with unshare: a network of loopback
+# alone, laid out for multicast by tests/shell/lib/net.py, from which nothing
+# leaves and into which nothing outside can answer, and a PID namespace whose
+# end takes every daemon with it, however the suite ends.
+#
+# TWO HOSTNAMES. A daemon's fingerprint is made from the hostname and the
+# machine-id, and a daemon ignores an announcement carrying its own -- two
+# daemons on one machine are one device to the protocol. Each device here
+# runs in a UTS namespace of its own, under its own hostname, so solo, alpha,
+# beta and gamma are four devices, as four machines on a LAN would be.
+#
+# ONE ADDRESS. All of them share one network, so all are 192.0.2.1, and they
+# are told apart by port, as the protocol allows. A device on a LAN answers an
+# announcement at its own address, where here every answer lands at that one
+# address; so while alpha and beta run, TCP 53317 is held without listening:
+# both take a port of their own and announce it, and discover's announcement,
+# which names 53317, is answered by a refused connection and the UDP fallback
+# rather than by a daemon registering with itself.
+#
+# WHAT IT CANNOT SAY: how another LocalSend implementation answers, a real
+# LAN's multicast, a device with an address of its own, an https peer -- the
+# crate's tests hold the client to a rustls server of their own -- or a page
+# opened by a browser rather than curl. docs/LOCALSEND.md says which of those
+# stand on reading the protocol.
+#
+# Exit 0 when every case passes, or when no namespace can be made here, which
+# is one counted skip: makepkg's chroot and some CI runners forbid them, and a
+# machine that cannot make one is not a machine with findings. 1 when a case
+# fails; 2 when the suite could not run -- no binary, or a tool it needs.
+
+set -uo pipefail
+
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+if [[ -n "${JAYOS_LOCALSEND_BIN_DIR:-}" ]]; then
+    DIR=$JAYOS_LOCALSEND_BIN_DIR
+elif [[ -x "$SRC/target/release/jayos-localsend" ]]; then
+    DIR="$SRC/target/release"
+else
+    DIR="$SRC/target/debug"
+fi
+BIN="$DIR/jayos-localsend"
+NET="$SRC/tests/shell/lib/net.py"
+CONTRACT="$SRC/contract"
+
+if [[ ! -x "$BIN" ]]; then
+    echo "  no jayos-localsend in $DIR: run cargo build, or set JAYOS_LOCALSEND_BIN_DIR" >&2
+    exit 2
+fi
+for tool in curl jq python3 unshare sha256sum; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        # curl, jq and python are the recipes' checkdepends; unshare is
+        # util-linux's and sha256sum coreutils', both in base.
+        echo "  test-loopback not exercised: $tool is not installed" >&2
+        exit 2
+    fi
+done
+for f in "$NET" "$CONTRACT/status-keys.txt" "$CONTRACT/peer-keys.txt" "$CONTRACT/peers-keys.txt" \
+         "$CONTRACT/state-keys.txt" "$CONTRACT/states.txt" "$CONTRACT/port-keys.txt" "$CONTRACT/share-keys.txt" \
+         "$CONTRACT/offer-keys.txt" "$CONTRACT/reply-keys.txt" "$CONTRACT/network.txt"; do
+    [[ -r "$f" ]] || { echo "  test-loopback not exercised: cannot read ${f#"$SRC"/}" >&2; exit 2; }
+done
+
+# The suite runs itself again inside the namespaces; everything below the
+# test of --inside runs there.
+NS=(unshare --user --map-root-user --net --uts --pid --fork --mount-proc)
+if [[ "${1:-}" != --inside ]]; then
+    if ! why=$("${NS[@]}" true 2>&1); then
+        printf '\n  skip the daemons on loopback not exercised: no user, network, UTS and PID namespace can be made here (%s)\n' \
+            "$(head -n 1 <<<"$why")"
+        printf '\n  \033[32m0 passed, 1 not exercised\033[0m\n'
+        exit 0
+    fi
+    JAYOS_LOCALSEND_BIN_DIR="$DIR" exec "${NS[@]}" bash "$SRC/tests/shell/test-loopback.sh" --inside
+fi
+
+PASS=0
+FAIL=0
+SKIP=0
+pass() { PASS=$((PASS + 1)); printf '  \033[32mok\033[0m   %s\n' "$1"; }
+bad()  { FAIL=$((FAIL + 1)); printf '  \033[31mfail\033[0m %s\n' "$1"; }
+skip() { printf '  skip %s\n' "$1"; SKIP=$((SKIP + 1)); }
+check() { # check <what> <expected> <actual>
+    if [[ "$2" == "$3" ]]; then pass "$1"; else
+        bad "$1"; printf '         expected: %s\n' "$2"; printf '         actual:   %s\n' "$3"; fi
+}
+summary() {
+    local skipped=""
+    echo
+    (( SKIP > 0 )) && skipped=", $SKIP not exercised"
+    if (( FAIL > 0 )); then
+        printf '  \033[31m%d passed, %d failed%s\033[0m\n' "$PASS" "$FAIL" "$skipped"
+        exit 1
+    fi
+    printf '  \033[32m%d passed%s\033[0m\n' "$PASS" "$skipped"
+    exit 0
+}
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/jayos-localsend-loopback.XXXXXX")" || exit 2
+DAEMONS=()
+cleanup() {
+    local pid
+    for pid in ${DAEMONS[@]+"${DAEMONS[@]}"}; do kill "$pid" 2>/dev/null; done
+    for pid in ${DAEMONS[@]+"${DAEMONS[@]}"}; do wait "$pid" 2>/dev/null; done
+    rm -rf "${WORK:?}"
+}
+trap cleanup EXIT
+
+# A contract list's entries, its # header and blank lines dropped, on one line.
+listed() { grep -vE '^[[:space:]]*(#|$)' "$1" | paste -sd' ' -; }
+# The keys of the JSON object in a file (or at the jq path given), in the
+# order they were written.
+keys_of() { jq -r "${2:-.} | keys_unsorted[]" "$1" 2>/dev/null | paste -sd' ' -; }
+# The keys of a JSON object that a contract list does not name.
+unlisted_keys() { # unlisted_keys <list> <file> [jq path]
+    comm -23 <(jq -r "${3:-.} | keys_unsorted[]" "$2" 2>/dev/null | LC_ALL=C sort -u) \
+        <(grep -vE '^[[:space:]]*(#|$)' "$1" | LC_ALL=C sort -u) | paste -sd' ' -
+}
+docs() { jq -s 'length' "$1" 2>/dev/null || echo "not JSON"; }
+present() { if [[ -e "$1" ]]; then echo present; else echo absent; fi; }
+# until_true <tenths of a second> <command...>
+until_true() {
+    local n
+    for ((n = 0; n < $1; n++)); do
+        "${@:2}" && return 0
+        sleep 0.1
+    done
+    return 1
+}
+
+echo
+echo "the network: loopback alone, laid out for multicast"
+if ! why=$(python3 -I "$NET" loopback 2>&1); then
+    skip "the daemons on loopback not exercised: loopback could not be laid out for multicast ($why)"
+    summary
+fi
+check "lo carries 224.0.0.0/4, and nothing else leaves this network" "lo" \
+    "$(awk 'NR > 1 && $2 == "000000E0" { print $1 }' /proc/net/route)"
+
+# prefix <device>: in PREFIX, the words that run a command as that device --
+# in a UTS namespace of its own under the device's name, with its own home,
+# runtime directory and config root, and nothing else of the environment: no
+# proxy, which the program's HTTP client would send a peer's request through.
+#
+# Words, not a function that runs them: a function put in the background is a
+# subshell, and $! its pid, not the program's, so a daemon started that way
+# is one the suite cannot stop or find. unshare, bash and env each exec the
+# next, so the pid $! names is the program's own.
+prefix() {
+    local device=$1
+    PREFIX=(unshare --uts -- bash -c 'printf %s "$1" > /proc/sys/kernel/hostname && shift && exec "$@"' _ "$device"
+            env -i PATH="$PATH" HOME="$WORK/$device/home" XDG_RUNTIME_DIR="$WORK/$device/run"
+            XDG_CONFIG_HOME="$WORK/$device/config")
+    case $device in
+        alpha) PREFIX+=(LOCALSEND_DIR="$WORK/alpha/received") ;;
+        beta)  PREFIX+=(LOCALSEND_PIN=2468) ;;
+    esac
+}
+run_as() { # run_as <device> <args...>: stdout to $WORK/out, stderr to $WORK/err, the status echoed
+    prefix "$1"
+    "${PREFIX[@]}" "$BIN" "${@:2}" >"$WORK/out" 2>"$WORK/err"
+    echo $?
+}
+declare -A PID_OF=()
+start() { # start <device> [options...]: its daemon, in the background
+    prefix "$1"
+    "${PREFIX[@]}" "$BIN" daemon "${@:2}" >"$WORK/$1/daemon.out" 2>"$WORK/$1/daemon.err" &
+    DAEMONS+=("$!")
+    PID_OF[$1]=$!
+}
+stop() { kill "${PID_OF[$1]}" 2>/dev/null; wait "${PID_OF[$1]}" 2>/dev/null; }
+run_dir() { printf '%s/%s/run/quickshell/localsend' "$WORK" "$1"; }
+http() { # http <url> [curl options...]: the body to $WORK/body, the head to $WORK/head, the status echoed
+    curl -s --noproxy '*' --max-time 10 -o "$WORK/body" -D "$WORK/head" -w '%{http_code}' "$@"
+}
+
+for device in solo alpha beta gamma; do
+    mkdir -p "$WORK/$device/home" "$WORK/$device/run" "$WORK/$device/config/quickshell"
+    printf '{}\n' > "$WORK/$device/config/quickshell/settings.json"
+done
+# beta's received files go where its settings say, ~ and all, as the
+# settings page's text box is written; alpha's where LOCALSEND_DIR says.
+printf '{"localsendDir": "~/inbox"}\n' > "$WORK/beta/config/quickshell/settings.json"
+INBOX="$WORK/beta/home/inbox"
+RECEIVED="$WORK/alpha/received"
+
+# A device's fingerprint as the program makes it: the hostname, and the first
+# machine-id file that reads, trimmed.
+MID=""
+for f in /etc/machine-id /var/lib/dbus/machine-id; do
+    if [[ -r "$f" ]]; then
+        MID=$(cat "$f")
+        MID="${MID#"${MID%%[![:space:]]*}"}"
+        MID="${MID%"${MID##*[![:space:]]}"}"
+        break
+    fi
+done
+fingerprint() { printf 'localsend:%s:%s' "$1" "$MID" | sha256sum | cut -d' ' -f1; }
+FA=$(fingerprint alpha)
+FB=$(fingerprint beta)
+FG=$(fingerprint gamma)
+DEFAULT=$(sed -n 's/^port //p' "$CONTRACT/network.txt")
+
+echo
+echo "a daemon alone, started bare as JayOS's island starts it"
+start solo
+SOLO="$(run_dir solo)"
+if until_true 50 test -s "$SOLO/port.json"; then
+    check "it takes $DEFAULT, network.txt's port, and says so in port.json" "{\"port\":$DEFAULT}" "$(jq -c . "$SOLO/port.json")"
+    check "port.json's keys are port-keys.txt's" "$(listed "$CONTRACT/port-keys.txt")" "$(keys_of "$SOLO/port.json")"
+    sleep 0.3
+    check "and it is still running, having joined the group" "running" \
+        "$(kill -0 "${PID_OF[solo]}" 2>/dev/null && echo running || { echo stopped; cat "$WORK/solo/daemon.out" "$WORK/solo/daemon.err"; })"
+    ST=$(run_as solo port-free "$DEFAULT")
+    check "port-free $DEFAULT, asked as localsend-setup.sh asks it: exit 1, the daemon holds it, and nothing printed" "1|" \
+        "$ST|$(cat "$WORK/out")"
+    if command -v pgrep >/dev/null 2>&1; then
+        check "pgrep -f \"jayos-localsend daemon\", as the setup and the doctor ask, finds it and nothing else" \
+            "${PID_OF[solo]}" "$(pgrep -f "jayos-localsend daemon" | paste -sd' ' -)"
+    else
+        skip "the daemon found by its command line not exercised: pgrep (procps-ng) is not installed"
+    fi
+    ST=$(run_as solo status)
+    check "status says its port, no peers, no transfer and no share, in status-keys.txt's order" \
+        "0|$DEFAULT|[]|{}|null|$(listed "$CONTRACT/status-keys.txt")" \
+        "$ST|$(jq -c .port "$WORK/out")|$(jq -c .peers "$WORK/out")|$(jq -c .state "$WORK/out")|$(jq -c .share "$WORK/out")|$(keys_of "$WORK/out")"
+    ST=$(http "http://127.0.0.1:$DEFAULT/api/localsend/v2/info")
+    check "and it says it is solo, by the fingerprint its hostname and machine-id make, offering no download" \
+        "200|solo|$(fingerprint solo)|$DEFAULT|false" \
+        "$ST|$(jq -r .alias "$WORK/body")|$(jq -r .fingerprint "$WORK/body")|$(jq -r .port "$WORK/body")|$(jq -r .download "$WORK/body")"
+    stop solo
+    ST=$(run_as solo port-free "$DEFAULT")
+    check "once it stops, port-free $DEFAULT: exit 0, even with the last connection's TIME_WAIT" "0|" "$ST|$(cat "$WORK/out")"
+else
+    bad "a daemon started bare wrote no port.json: $(head -c 300 "$WORK/solo/daemon.err")"
+    stop solo
+fi
+
+echo
+echo "two daemons on one network, each finding the other"
+python3 -I "$NET" hold "$DEFAULT" > "$WORK/held" 2>"$WORK/held.err" &
+DAEMONS+=("$!")
+if ! until_true 50 test -s "$WORK/held"; then
+    bad "$DEFAULT could not be held for the two daemons: $(cat "$WORK/held.err")"
+    summary
+fi
+start alpha --interval 1
+start beta --interval 1
+A="$(run_dir alpha)"
+B="$(run_dir beta)"
+if ! until_true 50 test -s "$A/port.json" || ! until_true 50 test -s "$B/port.json"; then
+    bad "the two daemons did not both start: $(head -c 300 "$WORK/alpha/daemon.err") $(head -c 300 "$WORK/beta/daemon.err")"
+    summary
+fi
+PA=$(jq -r .port "$A/port.json")
+PB=$(jq -r .port "$B/port.json")
+check "with $DEFAULT held, each takes a port of its own" "yes|yes|yes" \
+    "$( ((PA != DEFAULT)) && echo yes)|$( ((PB != DEFAULT)) && echo yes)|$( ((PA != PB)) && echo yes)"
+check "and says so on stderr" "port $DEFAULT is in use, so listening on $PA instead" "$(head -n 1 "$WORK/alpha/daemon.err")"
+
+found() { # found <run dir> <fingerprint>: whether that peers.json lists it
+    jq -e --arg f "$2" '.peers | any(.fingerprint == $f)' "$1/peers.json" >/dev/null 2>&1
+}
+if until_true 100 found "$A" "$FB" && until_true 100 found "$B" "$FA"; then
+    pass "alpha lists beta and beta lists alpha, each by the fingerprint its hostname and machine-id make"
+else
+    bad "the two daemons did not find each other: $(cat "$A/peers.json" "$B/peers.json" 2>&1 | head -c 600)"
+fi
+check "peers.json's keys are peers-keys.txt's" "$(listed "$CONTRACT/peers-keys.txt")" "$(keys_of "$A/peers.json")"
+jq --arg f "$FB" '.peers[] | select(.fingerprint == $f)' "$A/peers.json" > "$WORK/beta-seen" 2>/dev/null
+check "and a peer's keys are peer-keys.txt's, in its order" "$(listed "$CONTRACT/peer-keys.txt")" "$(keys_of "$WORK/beta-seen")"
+check "beta, as alpha has it: its name, the network's address, its own port, plain http, a desktop" \
+    "beta|192.0.2.1|$PB|http|desktop|Linux|false" \
+    "$(jq -r '[.alias, .address, .port, .protocol, .deviceType, .deviceModel, .download] | map(tostring) | join("|")' "$WORK/beta-seen")"
+check "seen within the last minute, by this machine's clock" "yes" \
+    "$( (( $(jq -r .seen "$WORK/beta-seen") >= $(date +%s) - 60 )) && echo yes)"
+ST=$(run_as alpha status)
+check "status, as alpha: its port, beta among its peers, no transfer" "0|$PA|true|{}" \
+    "$ST|$(jq -c .port "$WORK/out")|$(jq --arg f "$FB" '.peers | any(.fingerprint == $f)' "$WORK/out")|$(jq -c .state "$WORK/out")"
+
+echo
+echo "discover, as a third device on the network"
+ST=$(run_as gamma discover --no-scan)
+check "exit 0, and one JSON document, a list" "0|1|array" "$ST|$(docs "$WORK/out")|$(jq -r type "$WORK/out")"
+check "naming alpha and beta at their ports, and not itself" "$PA|$PB|0" \
+    "$(jq --arg f "$FA" '.[] | select(.fingerprint == $f) | .port' "$WORK/out")|$(jq --arg f "$FB" '.[] | select(.fingerprint == $f) | .port' "$WORK/out")|$(jq --arg f "$FG" '[.[] | select(.fingerprint == $f)] | length' "$WORK/out")"
+check "each peer with peer-keys.txt's keys, in its order" "$(listed "$CONTRACT/peer-keys.txt")" \
+    "$(jq -r '.[] | keys_unsorted | join(" ")' "$WORK/out" | sort -u | paste -sd'|' -)"
+check "and it wrote what it found to its own peers.json, which send reads" "yes|yes" \
+    "$(found "$(run_dir gamma)" "$FA" && echo yes)|$(found "$(run_dir gamma)" "$FB" && echo yes)"
+
+echo
+echo "send, from alpha to beta, beta asking a PIN"
+printf 'hello, beta\n' > "$WORK/note.txt"
+head -c $((3 * 262144 + 17)) /dev/urandom > "$WORK/big.bin"
+NOTE_SIZE=$(stat -c %s "$WORK/note.txt")
+BIG_SIZE=$(stat -c %s "$WORK/big.bin")
+
+ST=$(run_as alpha send "$FB" "$WORK/note.txt")
+check "with no PIN: exit 1, one envelope, saying a PIN is required" \
+    '1|1|{"error":"a PIN is required, or the PIN was wrong","ok":false}' "$ST|$(docs "$WORK/out")|$(jq -c . "$WORK/out")"
+check "beta wrote nothing for the island: its state.json is absent" "absent" "$(present "$B/state.json")"
+check "and alpha's state says the send failed, to beta, and why" "failed|beta|a PIN is required, or the PIN was wrong" \
+    "$(jq -r '[.state, .peer, .error] | join("|")' "$A/state.json" 2>/dev/null)"
+
+# send_to <from> <fingerprint> <answer> <args...>: a send in the background,
+# answered as the island answers it -- the word, written into the receiver's
+# decision file -- once the receiver's state.json says pending. The pending
+# state is kept in $WORK/pending; the send's status, stdout and stderr in
+# $WORK/send.status, .out and .err.
+send_to() {
+    local from=$1 to=$2 answer=$3 into sender
+    shift 3
+    case $from in alpha) into=$B ;; beta) into=$A ;; esac
+    rm -f "$into/state.json" "$WORK/pending"
+    prefix "$from"
+    "${PREFIX[@]}" "$BIN" send "$to" "$@" >"$WORK/send.out" 2>"$WORK/send.err" &
+    sender=$!
+    if until_true 100 grep -qs '"state": "pending"' "$into/state.json"; then
+        cp "$into/state.json" "$WORK/pending"
+        printf '%s' "$answer" > "$into/decision"
+    fi
+    wait "$sender"
+    echo $? > "$WORK/send.status"
+}
+
+send_to alpha "$FB" accept "$WORK/note.txt" "$WORK/big.bin" --pin 2468 --checksum
+if [[ -s "$WORK/pending" ]]; then
+    check "beta asks: pending, from alpha, the first file's name, two files and their bytes" \
+        "pending|alpha|note.txt|2|$((NOTE_SIZE + BIG_SIZE))" \
+        "$(jq -r '[.state, .peer, .file, .count, .bytes] | map(tostring) | join("|")' "$WORK/pending")"
+    check "every key of it one state-keys.txt names, and stamped with when" "|yes" \
+        "$(unlisted_keys "$CONTRACT/state-keys.txt" "$WORK/pending")|$( (( $(jq -r .updated "$WORK/pending") >= $(date +%s) - 60 )) && echo yes)"
+else
+    bad "beta never asked: its state.json did not say pending"
+fi
+check "accepted: the send exits 0 with one envelope saying two files went to beta" \
+    '0|{"message":"sent 2 file(s) to beta","ok":true}' "$(cat "$WORK/send.status")|$(cat "$WORK/send.out")"
+check "and both files are in beta's inbox, from its settings' ~/inbox, byte for byte" "same|same" \
+    "$(cmp -s "$WORK/note.txt" "$INBOX/note.txt" && echo same)|$(cmp -s "$WORK/big.bin" "$INBOX/big.bin" && echo same)"
+# The receiver answers the last upload before it records the transfer, so
+# its state is waited for rather than read once.
+if until_true 50 grep -qs '"state": "received"' "$B/state.json"; then
+    check "beta's state says received, from alpha, two files, and where they went" "received|alpha|2|$INBOX" \
+        "$(jq -r '[.state, .peer, .total, .dir] | map(tostring) | join("|")' "$B/state.json")"
+else
+    bad "beta's state never said received: $(cat "$B/state.json" 2>&1)"
+fi
+check "the answer was taken: beta's decision file is gone" "absent" "$(present "$B/decision")"
+check "alpha's state says sent, to beta, two files" "sent|beta|2" "$(jq -r '[.state, .peer, .total] | map(tostring) | join("|")' "$A/state.json")"
+check "and alpha's session, which cancel would end, is gone with the transfer" "absent" "$(present "$A/session")"
+
+send_to alpha "$FB" accept "$WORK/note.txt" --pin 2468
+check "the same file again: sent, and kept beside the first under the next free name" "0|same" \
+    "$(cat "$WORK/send.status")|$(cmp -s "$WORK/note.txt" "$INBOX/note (1).txt" && echo same)"
+
+send_to alpha "$FB" decline "$WORK/note.txt" --pin 2468
+check "declined: the send exits 1, saying so" '1|{"error":"the peer declined the transfer","ok":false}' \
+    "$(cat "$WORK/send.status")|$(cat "$WORK/send.out")"
+check "beta's state says declined, from alpha" "declined|alpha" "$(jq -r '[.state, .peer] | join("|")' "$B/state.json" 2>/dev/null)"
+check "and nothing more is in its inbox" "big.bin|note (1).txt|note.txt" "$(cd "$INBOX" && ls | paste -sd'|' -)"
+
+send_to beta "$FA" accept "$WORK/note.txt"
+check "from beta to alpha, which asks no PIN: sent, into alpha's LOCALSEND_DIR" \
+    '0|{"message":"sent 1 file(s) to alpha","ok":true}|same' \
+    "$(cat "$WORK/send.status")|$(cat "$WORK/send.out")|$(cmp -s "$WORK/note.txt" "$RECEIVED/note.txt" && echo same)"
+check "every state the island was shown is one states.txt lists" "" \
+    "$(for f in "$A/state.json" "$B/state.json"; do jq -r .state "$f"; done | grep -vxF -f <(grep -vE '^[[:space:]]*(#|$)' "$CONTRACT/states.txt"))"
+
+echo
+echo "share, from beta to a browser, behind beta's PIN"
+ST=$(run_as beta share "$WORK/big.bin")
+check "share: exit 0, one document, in offer-keys.txt's order" "0|1|$(listed "$CONTRACT/offer-keys.txt")" \
+    "$ST|$(docs "$WORK/out")|$(keys_of "$WORK/out")"
+check "naming the file, asking the PIN beta receives with, and no address, loopback being all there is" \
+    '["big.bin"]|true|[]' "$(jq -c .files "$WORK/out")|$(jq -c .pin "$WORK/out")|$(jq -c .urls "$WORK/out")"
+SUMMARY=$(jq -c . "$WORK/out")
+check "share.json's keys are share-keys.txt's, in its order" "$(listed "$CONTRACT/share-keys.txt")" "$(keys_of "$B/share.json")"
+ST=$(run_as beta status)
+check "status carries the same as its share" "0|$SUMMARY" "$ST|$(jq -c .share "$WORK/out")"
+ST=$(http "http://127.0.0.1:$PB/api/localsend/v2/info")
+check "and beta now offers the download API" "200|true" "$ST|$(jq -r .download "$WORK/body")"
+
+ST=$(http "http://127.0.0.1:$PB/")
+check "the page asks for the PIN, in a form" "401|1" "$ST|$(grep -c '<form method="post" action="/">' "$WORK/body")"
+ST=$(http "http://127.0.0.1:$PB/" --data 'pin=0000')
+check "a wrong one is said to be wrong" "401|1" "$ST|$(grep -c 'That PIN is not the one this share asks for.' "$WORK/body")"
+ST=$(http "http://127.0.0.1:$PB/" --data 'pin=2468')
+check "the right one lists the file, its link carrying a session" "200|1" \
+    "$ST|$(grep -cE 'href="/api/localsend/v2/download\?sessionId=[0-9a-f-]{36}&amp;fileId=[0-9a-f-]{36}" download>big.bin</a>' "$WORK/body")"
+ST=$(http "http://127.0.0.1:$PB/api/localsend/v2/prepare-download" -X POST)
+check "prepare-download with no PIN: 401, PIN required" '401|{"message":"PIN required"}' "$ST|$(jq -c . "$WORK/body")"
+ST=$(http "http://127.0.0.1:$PB/api/localsend/v2/prepare-download?pin=2468" -X POST)
+SESSION=$(jq -r .sessionId "$WORK/body")
+FILE_ID=$(jq -r '.files | keys_unsorted[0]' "$WORK/body")
+check "with it: the file on offer, its size, and beta as the device" "200|big.bin|$BIG_SIZE|beta|true" \
+    "$ST|$(jq -r ".files[\"$FILE_ID\"].fileName" "$WORK/body")|$(jq -r ".files[\"$FILE_ID\"].size" "$WORK/body")|$(jq -r .info.alias "$WORK/body")|$(jq -r .info.download "$WORK/body")"
+ST=$(http "http://127.0.0.1:$PB/api/localsend/v2/download?sessionId=$SESSION&fileId=$FILE_ID")
+check "and the download is the file, byte for byte, as an attachment named for it" "200|same|1" \
+    "$ST|$(cmp -s "$WORK/body" "$WORK/big.bin" && echo same)|$(grep -c 'Content-Disposition: attachment; filename="big.bin"' "$WORK/head")"
+
+ST=$(run_as beta unshare)
+check "unshare: exit 0, said, and share.json gone" '0|{"message":"stopped sharing","ok":true}|absent' \
+    "$ST|$(cat "$WORK/out")|$(present "$B/share.json")"
+ST=$(http "http://127.0.0.1:$PB/api/localsend/v2/download?sessionId=$SESSION&fileId=$FILE_ID")
+check "after which the session reaches nothing" "403" "$ST"
+ST=$(http "http://127.0.0.1:$PB/")
+check "the page says nothing is shared" "404|1" "$ST|$(grep -c 'Nothing is shared from this computer right now.' "$WORK/body")"
+ST=$(http "http://127.0.0.1:$PB/api/localsend/v2/info")
+check "and beta no longer offers the download API" "200|false" "$ST|$(jq -r .download "$WORK/body")"
+
+echo
+echo "cancel, as alpha, with nothing in flight"
+ST=$(run_as alpha cancel)
+check "exit 0, said, and alpha's state says cancelled" '0|{"message":"cancelled","ok":true}|cancelled' \
+    "$ST|$(cat "$WORK/out")|$(jq -r .state "$A/state.json")"
+check "and its envelope carries only keys reply-keys.txt names" "" "$(unlisted_keys "$CONTRACT/reply-keys.txt" "$WORK/out")"
+
+echo
+echo "an announcement nobody can register with, answered through the group"
+# A stand-in announces a device whose HTTP port refuses every connection, and
+# listens on a socket bound to the group's own address, which the kernel hands
+# only what is sent to the group: alpha's and beta's registers fail, and
+# their answers, the protocol's UDP fallback, reach it only if they were sent
+# there rather than to the stand-in's address.
+GROUP=$(sed -n 's/^group //p' "$CONTRACT/network.txt")
+STAND_IN=$(fingerprint stand-in)
+python3 -I "$NET" announce "$GROUP" "$DEFAULT" "$STAND_IN" 10 "$FA" "$FB" > "$WORK/answers" 2>"$WORK/answers.err"
+answered() { # answered <fingerprint>: its answers, announce false, as alias|port
+    jq -r --arg f "$1" 'select(.fingerprint == $f and .announce == false) | "\(.alias)|\(.port)"' \
+        "$WORK/answers" 2>/dev/null | sort -u | paste -sd' ' -
+}
+check "alpha answers to the group, announce false, saying it is alpha at its own port" "alpha|$PA" "$(answered "$FA")"
+check "and beta the same" "beta|$PB" "$(answered "$FB")"
+[[ -s "$WORK/answers.err" ]] && printf '         the stand-in said: %s\n' "$(head -c 300 "$WORK/answers.err")"
+check "neither lists itself, though its answer comes back to it through the group" "no|no" \
+    "$(found "$A" "$FA" && echo yes || echo no)|$(found "$B" "$FB" && echo yes || echo no)"
+
+for device in alpha beta; do
+    check "$device's daemon ran to the end, and is stopped by the suite, not by a fault" "running" \
+        "$(kill -0 "${PID_OF[$device]}" 2>/dev/null && echo running || { echo stopped; tail -n 3 "$WORK/$device/daemon.err"; })"
+done
+summary

@@ -1,0 +1,80 @@
+# Maintainer: Jadocee
+#
+# jayos-localsend, built from the checkout this file sits in.
+#
+#   cd packaging/arch && makepkg -si
+#
+# THIS IS THE RECIPE FOR A CHECKOUT, NOT FOR A RELEASE
+#
+# Everything comes from the working tree two directories up, whatever it
+# holds -- committed or not, so somebody changing the program builds and
+# installs the change without pushing it first. JayOS carries its own recipe
+# for the other case, an install of the release it pins by tag and by commit
+# (JayOS: pkgbuilds/jayos-localsend/PKGBUILD; docs/RELEASES.md here).
+#
+# Both recipes do nothing but name their sources and call packaging/steps.sh,
+# which holds every build flag, every proof and the file list once. Its
+# header says why. There is no install file: the package installs a command
+# and its contract, and nothing has to run when it lands -- the daemon is
+# started by JayOS's shell while its LocalSend switch is on, and by nothing
+# else.
+#
+# pkgver is VERSION, written out, and Cargo.toml's version says the same:
+# tests/shell/test-packaging.sh holds the three to each other. A pkgver()
+# function would make makepkg rewrite this file on every build, and a recipe
+# that edits itself in a checkout is a recipe whose diff nobody can read.
+
+pkgname=jayos-localsend
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="LocalSend for the JayOS shell: the LocalSend v2 protocol, spoken by the command the shell runs to find devices nearby, receive from them, send to them and share files to a browser"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Jadocee/jayos-localsend"
+license=('MIT')
+# glibc and gcc-libs for the binary, whose NEEDED list is libc and libgcc_s,
+# with libm and the loader allowed (steps.sh's check proves it on every
+# build). TLS, for a peer that announces https, is rustls, which holds the
+# peer to the certificate fingerprint it announced and to no authority, so
+# neither openssl nor ca-certificates is asked for.
+# tests/shell/test-packaging.sh holds this list, and JayOS's copy of it, to
+# each other.
+depends=('glibc' 'gcc-libs')
+# cargo is provided by the rustup package as well as by rust, so either
+# toolchain satisfies makepkg; git for JayOS's recipe's source line, kept
+# here so that both recipes ask for the same makedepends; and mold, which
+# packaging/steps.sh links with and refuses to build without.
+makedepends=('cargo' 'git' 'mold')
+# curl, which tests/shell/test-loopback.sh asks the daemon's HTTP API with;
+# jq, which the suites read the command's JSON with; and python, which
+# test-cli.sh holds a port with and test-loopback.sh lays loopback out for
+# multicast with, from its standard library alone. unshare is util-linux's,
+# which base brings, and binutils' readelf comes with base-devel.
+checkdepends=('curl' 'jq' 'python')
+# !lto: makepkg's lto option adds -flto=auto to C flags that reach only
+# ring's C, which the release profile's own LTO does not cover anyway.
+# !debug: the profile strips, so a -debug split package would be empty.
+options=('!lto' '!debug')
+source=()
+sha256sums=()
+
+# The checkout: two levels above this file. makepkg sets startdir to its
+# physical working directory already; realpath is for a caller that sets it
+# another way, as tests/shell/test-packaging.sh does.
+_tree() { realpath "$startdir/../.."; }
+_steps() { bash "$(_tree)/packaging/steps.sh" "$@"; }
+
+prepare() {
+    _steps fetch
+}
+
+build() {
+    _steps build
+}
+
+check() {
+    _steps check
+}
+
+package() {
+    _steps package "$pkgdir"
+}
