@@ -46,9 +46,10 @@
 # rather than by a daemon registering with itself.
 #
 # WHAT IT CANNOT SAY: how another LocalSend implementation answers, a real
-# LAN's multicast, a device with an address of its own, an https peer, or a
-# page opened by a browser rather than curl. docs/LOCALSEND.md says which of
-# those stand on reading the protocol.
+# LAN's multicast, a device with an address of its own, an https peer -- the
+# crate's tests hold the client to a rustls server of their own -- or a page
+# opened by a browser rather than curl. docs/LOCALSEND.md says which of those
+# stand on reading the protocol.
 #
 # Exit 0 when every case passes, or when no namespace can be made here, which
 # is one counted skip: makepkg's chroot and some CI runners forbid them, and a

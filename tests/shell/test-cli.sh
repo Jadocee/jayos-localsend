@@ -320,6 +320,7 @@ listed() {
         "$2" "$RECEIVER_PORT" "$1" > "$LS_RUN/peers.json"
 }
 NOTE_BYTES=$(stat -c %s "$WORK/note.txt")
+RECEIVER=""
 if hold listen; then
     DEAD=$HELD_PORT
     release "$LAST_HELD"
@@ -343,7 +344,6 @@ if hold listen; then
         check "and cancel, the same: said, and heard by the receiver" '0|true|/api/localsend/v2/cancel' \
             "$ST|$(jq -r .ok "$WORK/out")|$(sed -n 3p "$WORK/peer.log" 2>/dev/null | cut -d' ' -f1)"
         EXTRA=()
-        release "$RECEIVER"
     else
         skip "send and cancel past a proxy not exercised: python could not start the receiver"
     fi
@@ -352,6 +352,30 @@ else
 fi
 rm -f "$LS_RUN/peers.json" "$LS_RUN/session"
 
+echo
+echo "send to a peer that announces https"
+# The receiver speaks plain HTTP, so a send that reached it in the clear
+# would be written down there; one held to a certificate never gets past
+# the handshake. A fingerprint that is no SHA-256 leaves nothing to hold the
+# peer to, and is refused before the receiver is dialled.
+if [[ -n "$RECEIVER" ]]; then
+    : > "$WORK/peer.log"
+    rm -f "$LS_RUN/state.json"
+    listed https f2
+    ST=$(run send desk "$WORK/note.txt")
+    check "a fingerprint that is not 64 hex digits: exit 1, saying so, nothing written, nothing dialled" \
+        "1|'desk' asks for https but announced no certificate fingerprint to check it by, so nothing was sent. Run \`jayos-localsend discover\` again|absent|0" \
+        "$ST|$(jq -r .error "$WORK/out")|$([[ -e "$LS_RUN/state.json" ]] && echo present || echo absent)|$(grep -c . "$WORK/peer.log")"
+    listed https "$(printf '%064d' 0)"
+    ST=$(run send desk "$WORK/note.txt")
+    check "one that is, at a peer with no TLS: exit 1, could not reach it" "1|could not reach desk:" \
+        "$ST|$(jq -r .error "$WORK/out" | cut -c1-21)"
+    check "and nothing of the request reached the receiver in the clear" "0" "$(grep -c . "$WORK/peer.log")"
+    release "$RECEIVER"
+else
+    skip "send to a peer that announces https not exercised: there is no receiver to stand in for one"
+fi
+rm -f "$LS_RUN/peers.json"
 
 echo
 echo "port-free, which localsend-setup.sh branches on"

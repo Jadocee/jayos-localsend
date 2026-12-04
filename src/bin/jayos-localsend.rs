@@ -72,6 +72,11 @@
 
 use jayos_localsend::support::sha256::Sha256;
 use jayos_localsend::support::{self, cli, cli::Args, emit, paths, store, sysfs};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::WebPkiSupportedAlgorithms;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::{CertificateError, ClientConnection, DigitallySignedStruct, OtherError};
+use rustls::{SignatureScheme, StreamOwned};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Map, Value};
@@ -79,7 +84,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -87,6 +92,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, Either, LazyBuffers};
+use ureq::unversioned::transport::{NextTimeout, TcpConnector, Transport, TransportAdapter};
 
 /// Spec section 1. The multicast group is 224.0.0.167 specifically because
 /// some Android devices reject any group outside 224.0.0.0/24.
@@ -2589,6 +2597,565 @@ fn ip_string(addr: SocketAddr) -> String {
     addr.ip().to_string()
 }
 
+// ── reaching a peer ──────────────────────────────────────────────────────────
+
+/// An https peer's certificate, by the fingerprint the peer announced: the
+/// SHA-256 of the certificate's DER, which LocalSend writes as 64 hex digits
+/// (packages/core/src/crypto/cert.rs, `fingerprint_from_cert_der`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pin([u8; 32]);
+
+impl Pin {
+    /// The 32 bytes a fingerprint names, written in either case: LocalSend
+    /// writes upper case, and a peer that writes lower names the same
+    /// certificate. `None` for anything that is not 64 hex digits, which
+    /// names no certificate at all.
+    fn parse(text: &str) -> Option<Pin> {
+        let digits = text.as_bytes();
+        if digits.len() != 64 {
+            return None;
+        }
+        let mut bytes = [0u8; 32];
+        for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
+            let high = char::from(pair[0]).to_digit(16)?;
+            let low = char::from(pair[1]).to_digit(16)?;
+            *byte = ((high << 4) | low) as u8;
+        }
+        Some(Pin(bytes))
+    }
+
+    /// The fingerprint of a certificate, from its DER.
+    fn of(der: &[u8]) -> Pin {
+        let mut hash = Sha256::new();
+        hash.update(der);
+        Pin(hash.finish())
+    }
+}
+
+/// Upper case, as LocalSend writes a fingerprint.
+impl fmt::Display for Pin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02X}"))
+    }
+}
+
+/// An https peer that presented a certificate other than the one it
+/// announced.
+struct PinMismatch {
+    announced: Pin,
+    presented: Pin,
+}
+
+impl fmt::Display for PinMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "certificate mismatch: the peer presented {}, not the {} it announced",
+            self.presented, self.announced
+        )
+    }
+}
+
+/// The same as `Display`: rustls writes the error it carries this in with
+/// `Debug`, and the fields' names would bury the sentence.
+impl fmt::Debug for PinMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for PinMismatch {}
+
+/// Holds an https peer to the certificate it announced, inside the handshake.
+///
+/// A LocalSend device's certificate is self-signed, so no authority vouches
+/// for it, and the web's would not know it: what identifies the peer is the
+/// fingerprint it announced, and a certificate whose SHA-256 is that
+/// fingerprint is the peer, whatever name it carries -- peers are reached by
+/// address, and their certificates name none. That is LocalSend's own
+/// client's rule (packages/core/src/http/client/server_cert_verifier.rs).
+/// Checked here, in the handshake, rather than once an answer comes back, so
+/// that a device holding any other certificate is refused before a byte of
+/// the request is written: it never learns the files' names, the PIN or a
+/// session's tokens.
+///
+/// The certificate's dates are not read. The fingerprint names one
+/// certificate exactly, and the handshake's signature, checked below against
+/// that certificate's key, is what shows the peer holds it; a date would
+/// only refuse a peer whose certificate has aged, which says nothing about
+/// who it is.
+#[derive(Debug)]
+struct PinnedPeer {
+    pin: Pin,
+    /// The provider's own, so a signature is checked as rustls checks any.
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for PinnedPeer {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let presented = Pin::of(end_entity);
+        if presented != self.pin {
+            let mismatch = PinMismatch { announced: self.pin, presented };
+            return Err(rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(
+                Arc::new(mismatch),
+            ))));
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    // Both signatures are checked as rustls checks them, against the
+    // certificate just matched: a certificate is public -- anyone who heard
+    // the peer's announcement and dialled it has a copy -- and without these
+    // a device could present the peer's without holding its key.
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+/// The certificate this program presents to a peer it reaches over https.
+///
+/// LocalSend's server asks every client for one and refuses a handshake
+/// without it, unless it is serving its web page to browsers; it takes any
+/// that parses, is in date and is correctly self-signed, and reads the
+/// sender as whoever holds it (packages/core/src/http/server/common/
+/// client_cert_verifier.rs, and `sender_fingerprint` in http/server/mod.rs).
+struct Identity {
+    cert: CertificateDer<'static>,
+    key: PrivatePkcs8KeyDer<'static>,
+    /// The certificate's SHA-256: who the sender is, to a peer that has
+    /// checked it.
+    fingerprint: String,
+}
+
+/// Made the first time a run reaches an https peer, and never written
+/// anywhere: the key lives in this process and ends with it.
+///
+/// WHY IN MEMORY. An https peer reads the sender of a request as whoever
+/// holds this key, and LocalSend saves a transfer from a device marked as a
+/// favourite without asking anybody, where that is turned on (its
+/// `quickSaveFromFavorites`). A key kept in a file -- in the runtime
+/// directory, or under the home directory, where a backup or a sync copies
+/// it -- would let whoever read the file send to such a peer as this machine,
+/// and keeping it from them would be one more file whose place and mode had
+/// to be right on every machine. A key made each run is one no file holds.
+/// What that costs is a lasting identity over https: a peer cannot mark this
+/// machine as a favourite by its certificate, so a transfer to one is asked
+/// about on the other side, as one from a stranger is. The identity this
+/// machine keeps is the fingerprint it announces (`device_info`).
+static IDENTITY: OnceLock<Result<Identity, String>> = OnceLock::new();
+
+fn identity() -> Result<&'static Identity, String> {
+    IDENTITY.get_or_init(Identity::generate).as_ref().map_err(String::clone)
+}
+
+impl Identity {
+    /// An ECDSA P-256 key, and a certificate it signs itself. P-256 because
+    /// every TLS stack takes it and making one costs nothing; an RSA key,
+    /// which LocalSend's apps make, is one rcgen cannot make with ring. The
+    /// certificate has rcgen's dates, 1975 to 4096, as LocalSend's current
+    /// ones do: one that lives as long as this process has nothing to expire
+    /// for.
+    fn generate() -> Result<Identity, String> {
+        let key = rcgen::KeyPair::generate()
+            .map_err(|e| format!("could not make this machine's key for https: {e}"))?;
+        let mut params = rcgen::CertificateParams::default();
+        let mut name = rcgen::DistinguishedName::new();
+        name.push(rcgen::DnType::CommonName, "jayos-localsend");
+        params.distinguished_name = name;
+        let cert = params
+            .self_signed(&key)
+            .map_err(|e| format!("could not make this machine's certificate for https: {e}"))?
+            .der()
+            .clone();
+        Ok(Identity {
+            fingerprint: Pin::of(&cert).to_string(),
+            cert,
+            key: PrivatePkcs8KeyDer::from(key.serialize_der()),
+        })
+    }
+}
+
+/// rustls set up for one https peer: its certificate held to `pin`, and this
+/// machine's presented.
+fn pinned_tls(pin: Pin) -> Result<Arc<rustls::ClientConfig>, String> {
+    let identity = identity()?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier =
+        Arc::new(PinnedPeer { pin, algorithms: provider.signature_verification_algorithms });
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("could not set up TLS: {e}"))?
+        // rustls's name for a verifier of the caller's own, which here takes
+        // one certificate, by its hash, where the web's takes any a public
+        // authority signed.
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_auth_cert(
+            vec![identity.cert.clone()],
+            PrivateKeyDer::Pkcs8(identity.key.clone_key()),
+        )
+        .map_err(|e| format!("could not present this machine's certificate: {e}"))?;
+    Ok(Arc::new(config))
+}
+
+/// The TLS of a request to a peer: none for http, and for https a handshake
+/// held to the peer's certificate.
+///
+/// Made as ureq's own rustls connector is (src/tls/rustls.rs in ureq 3.5.2),
+/// with its verifier and its client certificate this program's: ureq's
+/// TlsConfig takes a client certificate, but has no room for a verifier of
+/// the caller's own.
+#[derive(Debug)]
+struct PeerTls {
+    /// `None` in an agent made for a plain http peer, which refuses an https
+    /// address rather than check it any other way.
+    tls: Option<Arc<rustls::ClientConfig>>,
+}
+
+impl<In: Transport> Connector<In> for PeerTls {
+    type Out = Either<In, PeerTlsTransport>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let Some(transport) = chained else { return Ok(None) };
+        if details.uri.scheme() != Some(&ureq::http::uri::Scheme::HTTPS) {
+            return Ok(Some(Either::A(transport)));
+        }
+        let Some(config) = &self.tls else {
+            return Err(ureq::Error::Tls(
+                "an https peer is reached only through the certificate it announced, and none was given",
+            ));
+        };
+        // A peer is reached by its address: rustls sends no name for one,
+        // and the verifier reads none.
+        let host = details.uri.host().unwrap_or_default();
+        let Ok(address) = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>()
+        else {
+            return Err(ureq::Error::Tls(
+                "an https peer is reached by its address, never by a name",
+            ));
+        };
+        let mut connection = ClientConnection::new(Arc::clone(config), ServerName::from(address))?;
+        let mut socket = TransportAdapter::new(
+            Box::new(transport) as Box<dyn Transport>,
+            details.current_time.clone(),
+        );
+        // The handshake's allowance is measured from here, not from the
+        // connection's start as ureq's own connector measures it: the call
+        // that would, set_timeout_at, is ureq's alone. So the handshake may
+        // run past the request's deadline by as long as the TCP connection
+        // took; what follows it is held to that deadline again.
+        socket.set_timeout(details.timeout);
+        connection.complete_io(&mut socket).map_err(handshake_error)?;
+        Ok(Some(Either::B(PeerTlsTransport {
+            buffers: LazyBuffers::new(
+                details.config.input_buffer_size(),
+                details.config.output_buffer_size(),
+            ),
+            stream: StreamOwned::new(connection, socket),
+        })))
+    }
+}
+
+/// A handshake that failed, as ureq carries it: a TLS failure as rustls's own
+/// error, which `describe` reads a certificate mismatch out of, and anything
+/// else -- a timeout, a reset -- as what it was.
+fn handshake_error(error: io::Error) -> ureq::Error {
+    match error.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()) {
+        Some(tls) => ureq::Error::Rustls(tls.clone()),
+        None => ureq::Error::from(error),
+    }
+}
+
+/// A request's connection to an https peer, once its handshake has held.
+struct PeerTlsTransport {
+    buffers: LazyBuffers,
+    stream: StreamOwned<ClientConnection, TransportAdapter>,
+}
+
+impl fmt::Debug for PeerTlsTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerTlsTransport").finish_non_exhaustive()
+    }
+}
+
+impl Transport for PeerTlsTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.stream.get_mut().set_timeout(timeout);
+        let output = &self.buffers.output()[..amount];
+        self.stream.write_all(output)?;
+        Ok(())
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.stream.get_mut().set_timeout(timeout);
+        let input = self.buffers.input_append_buf();
+        let amount = self.stream.read(input)?;
+        self.buffers.input_appended(amount);
+        Ok(amount > 0)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.stream.get_mut().get_mut().is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        true
+    }
+}
+
+/// The agent a request to a peer goes through. Every request to one is made
+/// with an agent from here, and the subnet scan's with one for http.
+///
+/// NO PROXY. ureq's default configuration takes ALL_PROXY, HTTPS_PROXY and
+/// HTTP_PROXY, in either case, and NO_PROXY, from the environment, and the
+/// session JayOS starts this in may carry a proxy set for the web. A peer is
+/// a device on this network, reached by its address: through a proxy the
+/// request fails, since a proxy elsewhere cannot reach a private address,
+/// and on its way it shows the proxy the files' names, the PIN and the
+/// session's tokens.
+///
+/// THE TRANSPORT IS THIS PROGRAM'S. ureq's TCP, then `PeerTls`, which passes
+/// plain http through and holds an https peer to its certificate; with no
+/// `tls`, an https address is refused. No request to a peer is checked
+/// against the web's certificate authorities, which no LocalSend device's
+/// certificate comes from.
+fn peer_agent(timeout: Duration, tls: Option<Arc<rustls::ClientConfig>>) -> ureq::Agent {
+    let config = ureq::Agent::config_builder().timeout_global(Some(timeout)).proxy(None).build();
+    ureq::Agent::with_parts(
+        config,
+        TcpConnector::default().chain(PeerTls { tls }),
+        DefaultResolver::default(),
+    )
+}
+
+/// A peer as a request reaches it.
+#[derive(Debug, Clone, PartialEq)]
+struct Target {
+    /// `http://` or `https://`, the peer's address and port, and the API's
+    /// path (`peer_base`).
+    base: String,
+    /// The certificate an https peer must present; none for http.
+    pin: Option<Pin>,
+}
+
+/// Why a peer cannot be reached as it is known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Unreachable {
+    /// Its address is not an IP address.
+    Address,
+    /// It asks for https and announced no fingerprint to hold it to.
+    Fingerprint,
+}
+
+impl fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Unreachable::Address => "its address is not an IP address",
+            Unreachable::Fingerprint => {
+                "it asks for https and announced no certificate fingerprint to check it by"
+            }
+        })
+    }
+}
+
+impl Target {
+    /// From what is known of a peer -- its entry in peers.json, or what an
+    /// announcement said beside the address it came from -- by the scheme it
+    /// announced. An https peer whose fingerprint is not a SHA-256 is refused
+    /// here, before anything is dialled: with nothing to hold its certificate
+    /// to, the request would go to whoever answers at the address.
+    fn of(peer: &Value) -> Result<Target, Unreachable> {
+        let base = peer_base(peer).ok_or(Unreachable::Address)?;
+        if peer_protocol(peer) != "https" {
+            return Ok(Target { base, pin: None });
+        }
+        let fingerprint = peer.get("fingerprint").and_then(Value::as_str).unwrap_or("");
+        let pin = Pin::parse(fingerprint).ok_or(Unreachable::Fingerprint)?;
+        Ok(Target { base, pin: Some(pin) })
+    }
+
+    /// The agent for a request to it that gives up after `timeout`. The
+    /// first one made for an https peer in a run makes this machine's
+    /// certificate, which every later one presents.
+    fn agent(&self, timeout: Duration) -> Result<ureq::Agent, String> {
+        let tls = self.pin.map(pinned_tls).transpose()?;
+        Ok(peer_agent(timeout, tls))
+    }
+}
+
+/// Why a request to a peer came to nothing.
+#[derive(Debug)]
+enum PeerError {
+    /// The request failed: the peer's status, or the connection, its
+    /// handshake among it.
+    Request(ureq::Error),
+    /// The peer answered with something that is not the JSON the protocol
+    /// says.
+    Reply(String),
+}
+
+impl fmt::Display for PeerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PeerError::Request(e) => f.write_str(&describe(e)),
+            PeerError::Reply(e) => f.write_str(e),
+        }
+    }
+}
+
+/// A failed request, in words. A certificate other than the one a peer
+/// announced is said as that: rustls carries it in an error it writes out
+/// with `Debug`, which would bury the one thing worth saying.
+fn describe(error: &ureq::Error) -> String {
+    if let ureq::Error::Rustls(rustls::Error::InvalidCertificate(CertificateError::Other(other))) =
+        error
+    {
+        if let Some(mismatch) = other.0.downcast_ref::<PinMismatch>() {
+            return mismatch.to_string();
+        }
+    }
+    error.to_string()
+}
+
+/// A peer's answer, read as the JSON it should be, and no more of it than
+/// MAX_RESPONSE. A body that cannot be read is read as empty, which is not
+/// JSON either: the request was answered, and what came back is the fault.
+fn read_reply<T: serde::de::DeserializeOwned>(
+    response: &mut ureq::http::Response<ureq::Body>,
+) -> Result<T, PeerError> {
+    let text = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_RESPONSE)
+        .lossy_utf8(true)
+        .read_to_string()
+        .unwrap_or_default();
+    serde_json::from_str(&text).map_err(|e| PeerError::Reply(e.to_string()))
+}
+
+/// Spec 3.1, and 3.2's probe: this device's info to a peer's register, and
+/// the peer's own in answer.
+///
+/// To an https peer as to any, with the fingerprint this device announces,
+/// though the certificate it presents has another: LocalSend's server then
+/// answers and records nothing (`register` in packages/core/src/http/server/
+/// v2.rs), and learns of this device as it learns of any it hears announce
+/// itself, by registering with it in turn, over the http and under the
+/// fingerprint this device announces. Claiming the certificate's would have
+/// it listed twice, once under a fingerprint that changes with every run.
+fn register_with(agent: &ureq::Agent, base: &str, info: &DeviceInfo) -> Result<Value, PeerError> {
+    let body = serde_json::to_vec(info).map_err(|e| PeerError::Request(ureq::Error::Json(e)))?;
+    let mut response = agent
+        .post(format!("{base}/register"))
+        .header("Content-Type", "application/json")
+        .send(&body[..])
+        .map_err(PeerError::Request)?;
+    read_reply(&mut response)
+}
+
+/// This device as a prepare-upload names it to `target`.
+///
+/// To an https peer, by the fingerprint of the certificate this program
+/// presents, where to any other it is the one it announces: LocalSend's
+/// server compares the two and answers 403 where the certificate does not
+/// bear the claim out (`prepare_upload` in packages/core/src/http/server/
+/// v2.rs), since the claim is what a favourite is found by.
+fn sender_info(target: &Target) -> Result<DeviceInfo, String> {
+    let mut info = device_info(DEFAULT_PORT);
+    if target.pin.is_some() {
+        info.fingerprint = identity()?.fingerprint.clone();
+    }
+    Ok(info)
+}
+
+/// Spec 4.1, as a sender asks it: `body` offers the files, and the answer is
+/// the session the peer grants, or `None` where it answers 204, wanting none
+/// of them.
+fn prepare_upload(
+    agent: &ureq::Agent,
+    base: &str,
+    body: &[u8],
+    pin: Option<&str>,
+) -> Result<Option<SessionAccepted>, PeerError> {
+    let mut request =
+        agent.post(format!("{base}/prepare-upload")).header("Content-Type", "application/json");
+    if let Some(pin) = pin {
+        // Encoded, where the Python interpolated it raw and produced an
+        // invalid URL for a PIN with a space in it.
+        request = request.query("pin", pin);
+    }
+    let mut response = request.send(body).map_err(PeerError::Request)?;
+    if response.status() == 204 {
+        return Ok(None);
+    }
+    read_reply(&mut response).map(Some)
+}
+
+/// Spec 4.2: one file's bytes, streamed from `source` as they are read.
+fn upload_file(
+    agent: &ureq::Agent,
+    base: &str,
+    session_id: &str,
+    file_id: &str,
+    token: &str,
+    size: u64,
+    source: &mut dyn Read,
+) -> Result<(), PeerError> {
+    agent
+        .post(format!("{base}/upload"))
+        .query("sessionId", session_id)
+        .query("fileId", file_id)
+        .query("token", token)
+        .header("Content-Type", "application/octet-stream")
+        .header("Content-Length", size.to_string())
+        .send(ureq::SendBody::from_reader(source))
+        .map(drop)
+        .map_err(PeerError::Request)
+}
+
+/// Spec 4.3, as the sender asks it.
+fn cancel_session(agent: &ureq::Agent, base: &str, session_id: &str) -> Result<(), PeerError> {
+    agent
+        .post(format!("{base}/cancel"))
+        .query("sessionId", session_id)
+        .send(&b""[..])
+        .map(drop)
+        .map_err(PeerError::Request)
+}
+
 // ── discovery ────────────────────────────────────────────────────────────────
 
 /// A UDP socket for the announcement group.
@@ -2678,56 +3245,42 @@ fn announce(socket: &UdpSocket, info: &DeviceInfo) {
     }
 }
 
-/// The agent every request to a peer goes through: `send`'s, `cancel`'s, and
-/// the daemon's, its answers to announcements and its subnet scan.
-///
-/// NO PROXY. ureq's default configuration takes ALL_PROXY, HTTPS_PROXY and
-/// HTTP_PROXY, in either case, and NO_PROXY, from the environment, and the
-/// session JayOS starts this in may carry a proxy set for the web. A peer is
-/// a device on this network, reached by its address: through a proxy the
-/// request fails, since a proxy elsewhere cannot reach a private address,
-/// and on its way it shows the proxy the files' names, the PIN and the
-/// session's tokens.
-fn http_agent(timeout: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(timeout)).proxy(None).build().new_agent()
+/// What the answer to an announcement from `address` is addressed by, as
+/// `Target::of` reads it: the scheme, the port and the fingerprint the
+/// announcement gave, and nothing else of it -- the address is the one the
+/// datagram came from, never one the announcement names.
+fn announcer(address: &str, message: &Value) -> Value {
+    json!({
+        "address": address,
+        "port": message.get("port"),
+        "protocol": message.get("protocol"),
+        "fingerprint": message.get("fingerprint"),
+    })
 }
 
-/// Spec 3.1: the primary reply to an announcement.
+/// Spec 3.1: the answer to an announcement.
 ///
-/// The spec is explicit that the HTTP POST comes first and the UDP reply is a
-/// fallback. Replying only over UDP -- which an earlier version of this did --
-/// leaves any peer that ignores UDP replies unaware we exist, and discovery
-/// then looks one-directional for no visible reason.
-fn register_with(
-    agent: &ureq::Agent,
-    address: &str,
-    port: u16,
-    info: &DeviceInfo,
-) -> Option<Value> {
-    let url = format!("http://{address}:{port}{API}/register");
-    let body = serde_json::to_vec(info).ok()?;
+/// HTTP first: this device's info to the announcer's register, by the scheme
+/// it announced and, for https, held to the fingerprint it announced. The
+/// spec is explicit that the HTTP POST comes first and the UDP reply is a
+/// fallback. Replying only over UDP -- which an earlier version of this did
+/// -- leaves any peer that ignores UDP replies unaware we exist, and
+/// discovery then looks one-directional for no visible reason.
+fn reply(socket: &UdpSocket, announcer: &Value, info: &DeviceInfo) {
+    let registered = Target::of(announcer)
+        .map_err(|why| why.to_string())
+        .and_then(|target| Ok((target.agent(REGISTER_TIMEOUT)?, target)))
+        .and_then(|(agent, target)| {
+            register_with(&agent, &target.base, info).map_err(|e| e.to_string())
+        });
+    let Err(why) = registered else { return };
+    debug(format_args!("could not register with an announcer, so answering by UDP: {why}"));
 
-    let mut response =
-        agent.post(&url).header("Content-Type", "application/json").send(&body[..]).ok()?;
-
-    let text = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_RESPONSE)
-        .lossy_utf8(true)
-        .read_to_string()
-        .ok()?;
-    serde_json::from_str(&text).ok()
-}
-
-fn reply(socket: &UdpSocket, address: &str, port: u16, info: &DeviceInfo) {
-    if register_with(&http_agent(REGISTER_TIMEOUT), address, port, info).is_some() {
-        return;
-    }
     // HTTP unreachable: fall back to the UDP response the spec allows.
     let payload = Announcement { info, announce: false };
     let Ok(bytes) = serde_json::to_vec(&payload) else { return };
-    if let Err(e) = socket.send_to(&bytes, (address, port)) {
+    let address = announcer.get("address").and_then(Value::as_str).unwrap_or_default();
+    if let Err(e) = socket.send_to(&bytes, (address, peer_port(announcer))) {
         debug(format_args!("udp reply to {address} failed: {e}"));
     }
 }
@@ -2773,12 +3326,12 @@ fn listen(
 
         // Only an announcement expects a reply (spec 3.1).
         if truthy(message.get("announce")) {
-            let port = peer_port(&message);
+            let announcer = announcer(&address, &message);
             let socket = Arc::clone(&socket);
             let info = with_share(info);
             if let Err(e) = thread::Builder::new()
                 .name("localsend-reply".into())
-                .spawn(move || reply(&socket, &address, port, &info))
+                .spawn(move || reply(&socket, &announcer, &info))
             {
                 debug(format_args!("could not start a reply: {e}"));
             }
@@ -2793,6 +3346,13 @@ fn listen(
 /// Some networks -- guest VLANs, most corporate wifi -- drop multicast
 /// entirely, and without this discovery simply never works there with no
 /// indication why.
+///
+/// Over http alone. A device that serves only https -- a LocalSend app with
+/// its encryption on, which is its default -- does not answer, and is not
+/// found this way. Probing one would take a client that accepts whatever
+/// certificate answers, to learn its fingerprint, as LocalSend's own scan
+/// does; every request this program makes to an https peer is held to a
+/// fingerprint the peer announced, and a probe has none.
 fn scan_subnet(peers: &Arc<Peers>, info: &DeviceInfo, timeout: Duration) {
     let ours: HashSet<String> = local_addresses().into_iter().collect();
     // By /24 prefix, so two addresses on the same subnet -- a wired and a
@@ -2825,7 +3385,7 @@ fn scan_subnet(peers: &Arc<Peers>, info: &DeviceInfo, timeout: Duration) {
     // One agent shared by the workers rather than one per probe: the Python
     // opened a connection per host too, but building a client 254 times over
     // costs more here than the probe does.
-    let agent = http_agent(timeout);
+    let agent = peer_agent(timeout, None);
     let next = AtomicUsize::new(0);
     // The Python joined each probe with `timeout + 1` and carried on, so the
     // scan never held anything up for longer than that. Same bound, expressed
@@ -2840,7 +3400,8 @@ fn scan_subnet(peers: &Arc<Peers>, info: &DeviceInfo, timeout: Duration) {
                     return;
                 }
                 let host = &targets[index];
-                if let Some(result) = register_with(&agent, host, DEFAULT_PORT, info) {
+                let base = format!("http://{host}:{DEFAULT_PORT}{API}");
+                if let Ok(result) = register_with(&agent, &base, info) {
                     peers.add(&result, host);
                 }
             });
@@ -3095,11 +3656,21 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
     };
 
     let alias = peer.get("alias").and_then(Value::as_str).unwrap_or("peer").to_string();
-    let Some(base) = peer_base(&peer) else {
-        return emit::failure(format!(
-            "'{}' has no usable address. Run `jayos-localsend discover` again",
-            opts.peer
-        ));
+    let target = match Target::of(&peer) {
+        Ok(target) => target,
+        Err(Unreachable::Address) => {
+            return emit::failure(format!(
+                "'{}' has no usable address. Run `jayos-localsend discover` again",
+                opts.peer
+            ));
+        }
+        Err(Unreachable::Fingerprint) => {
+            return emit::failure(format!(
+                "'{}' asks for https but announced no certificate fingerprint to check it by, \
+                 so nothing was sent. Run `jayos-localsend discover` again",
+                opts.peer
+            ));
+        }
     };
 
     let mut files = Ordered::default();
@@ -3142,6 +3713,18 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
         paths.insert(id, path);
     }
 
+    // Before the island is shown a transfer: an https peer is reached with a
+    // certificate of this machine's, and a send that could not make one has
+    // not begun.
+    let agents = target
+        .agent(PREPARE_TIMEOUT)
+        .and_then(|prepare| Ok((prepare, target.agent(UPLOAD_TIMEOUT)?)))
+        .and_then(|agents| Ok((agents, sender_info(&target)?)));
+    let ((prepare, upload), info) = match agents {
+        Ok(ready) => ready,
+        Err(e) => return emit::failure(e),
+    };
+
     set_state(json!({
         "state": "pending",
         "peer": alias,
@@ -3150,48 +3733,25 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
         "count": files.len(),
     }));
 
-    let mut prepare = http_agent(PREPARE_TIMEOUT)
-        .post(format!("{base}/prepare-upload"))
-        .header("Content-Type", "application/json");
-    if let Some(pin) = &opts.pin {
-        // Encoded, where the Python interpolated it raw and produced an
-        // invalid URL for a PIN with a space in it.
-        prepare = prepare.query("pin", pin);
-    }
-
     // Serialised from a struct, not `json!`: routing `files` through `Value`
     // would sort it by file id and offer the peer the files in an order the
     // person who ran this did not choose.
-    let body = match serde_json::to_vec(&PrepareRequest {
-        info: &device_info(DEFAULT_PORT),
-        files: &files,
-    }) {
+    let body = match serde_json::to_vec(&PrepareRequest { info: &info, files: &files }) {
         Ok(b) => b,
         Err(e) => return emit::failure(format!("could not build the request: {e}")),
     };
 
-    let session: SessionAccepted = match prepare.send(&body[..]) {
-        Ok(mut response) => {
-            if response.status() == 204 {
-                set_state(json!({ "state": "sent", "peer": alias, "total": 0 }));
-                return emit::success_with("peer reports nothing to transfer");
-            }
-            let text = response
-                .body_mut()
-                .with_config()
-                .limit(MAX_RESPONSE)
-                .lossy_utf8(true)
-                .read_to_string()
-                .unwrap_or_default();
-            match serde_json::from_str(&text) {
-                Ok(v) => v,
-                Err(e) => {
-                    set_state(json!({ "state": "failed", "peer": alias, "error": e.to_string() }));
-                    return emit::failure(format!("could not read the reply from {alias}: {e}"));
-                }
-            }
+    let session = match prepare_upload(&prepare, &target.base, &body, opts.pin.as_deref()) {
+        Ok(Some(session)) => session,
+        Ok(None) => {
+            set_state(json!({ "state": "sent", "peer": alias, "total": 0 }));
+            return emit::success_with("peer reports nothing to transfer");
         }
-        Err(ureq::Error::StatusCode(code)) => {
+        Err(PeerError::Reply(e)) => {
+            set_state(json!({ "state": "failed", "peer": alias, "error": e }));
+            return emit::failure(format!("could not read the reply from {alias}: {e}"));
+        }
+        Err(PeerError::Request(ureq::Error::StatusCode(code))) => {
             // Spec 4.1 defines each of these; collapsing them into "failed"
             // hides the difference between a declined transfer and a wrong
             // PIN.
@@ -3207,7 +3767,7 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
             set_state(json!({ "state": "failed", "peer": alias, "error": reason }));
             return emit::failure(reason);
         }
-        Err(e) => {
+        Err(e @ PeerError::Request(_)) => {
             set_state(json!({ "state": "failed", "peer": alias, "error": e.to_string() }));
             return emit::failure(format!("could not reach {alias}: {e}"));
         }
@@ -3242,7 +3802,6 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
     }
     let total_bytes = total_bytes.max(1);
 
-    let agent = http_agent(UPLOAD_TIMEOUT);
     let mut done_bytes: u64 = 0;
 
     for (file_id, token) in tokens.iter() {
@@ -3274,21 +3833,20 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
             count: tokens.len(),
         };
 
-        let result = agent
-            .post(format!("{base}/upload"))
-            .query("sessionId", &session_id)
-            .query("fileId", file_id)
-            .query("token", token.as_str().unwrap_or(""))
-            .header("Content-Type", "application/octet-stream")
-            .header("Content-Length", size.to_string())
-            .send(ureq::SendBody::from_reader(&mut reader));
+        let token = token.as_str().unwrap_or("");
+        let result =
+            upload_file(&upload, &target.base, &session_id, file_id, token, size, &mut reader);
 
         if let Err(e) = result {
             let reason = match e {
-                ureq::Error::StatusCode(403) => "invalid token or address".to_string(),
-                ureq::Error::StatusCode(409) => "the peer started another session".to_string(),
-                ureq::Error::StatusCode(422) => "checksum mismatch".to_string(),
-                ureq::Error::StatusCode(other) => format!("HTTP {other}"),
+                PeerError::Request(ureq::Error::StatusCode(403)) => {
+                    "invalid token or address".to_string()
+                }
+                PeerError::Request(ureq::Error::StatusCode(409)) => {
+                    "the peer started another session".to_string()
+                }
+                PeerError::Request(ureq::Error::StatusCode(422)) => "checksum mismatch".to_string(),
+                PeerError::Request(ureq::Error::StatusCode(other)) => format!("HTTP {other}"),
                 other => other.to_string(),
             };
             set_state(json!({
@@ -3353,13 +3911,14 @@ fn cmd_cancel() -> ExitCode {
     let peer = session.get("peer");
 
     if !id.is_empty() && peer.map(|p| truthy(Some(p))).unwrap_or(false) {
-        if let Some(base) = peer.and_then(peer_base) {
-            // Best effort: the peer may already have gone, and the local state
-            // still has to be cleared.
-            let _ = http_agent(CANCEL_TIMEOUT)
-                .post(format!("{base}/cancel"))
-                .query("sessionId", id)
-                .send(&b""[..]);
+        // Best effort: the peer may already have gone, and the local state
+        // still has to be cleared. A peer that cannot be reached as it is
+        // recorded -- no address, or https with no fingerprint to hold it to
+        // -- is not told at all.
+        if let Some(Ok(target)) = peer.map(Target::of) {
+            if let Ok(agent) = target.agent(CANCEL_TIMEOUT) {
+                let _ = cancel_session(&agent, &target.base, id);
+            }
         }
         let _ = fs::remove_file(cfg().session_file());
     }
@@ -5410,5 +5969,458 @@ mod tests {
         }
         assert_eq!(prepare("2468").0, 429, "locked out after five wrong");
         assert_eq!(http(port, "POST", "/", "pin=2468").0, 429, "and the page shares the lockout");
+    }
+
+    // ── peers over https ─────────────────────────────────────────────────────
+
+    #[test]
+    fn a_fingerprint_is_sixty_four_hex_digits_in_either_case() {
+        let upper = Sha256::hex_of(b"a certificate").to_ascii_uppercase();
+        let pin = Pin::parse(&upper).expect("a fingerprint");
+        assert_eq!(pin.to_string(), upper, "written back as LocalSend writes one");
+        assert_eq!(
+            Pin::parse(&upper.to_ascii_lowercase()),
+            Some(pin),
+            "one certificate in either case"
+        );
+        assert_eq!(Pin::of(b"a certificate"), pin, "the SHA-256 of what it fingerprints");
+        for text in ["", "abc", &upper[1..], &format!("{upper}0"), &format!(" {}", &upper[1..])] {
+            assert_eq!(Pin::parse(text), None, "{text:?} names no certificate");
+        }
+        assert_eq!(Pin::parse(&"g".repeat(64)), None);
+        assert_eq!(Pin::parse(&"é".repeat(32)), None, "64 bytes that are not 64 digits");
+    }
+
+    /// What a stand-in https peer saw.
+    #[derive(Debug, Default)]
+    struct Seen {
+        /// Connections taken, and connections over.
+        accepted: usize,
+        finished: usize,
+        /// The SHA-256 of each client certificate its verifier accepted.
+        client_certs: Vec<String>,
+        /// Bytes of request read from every connection, decrypted: none
+        /// until a handshake holds.
+        read: usize,
+        requests: Vec<Asked>,
+    }
+
+    /// A request a stand-in https peer read.
+    #[derive(Debug)]
+    struct Asked {
+        target: String,
+        body: Vec<u8>,
+        /// The SHA-256 of the client's certificate on its connection. A
+        /// connection that resumes an earlier session is not shown the
+        /// certificate again, and is not verified again, but carries it.
+        certificate: Option<String>,
+    }
+
+    /// A LocalSend device with its encryption on, as far as the requests this
+    /// program makes go: rustls, on a loopback port of its own, presenting a
+    /// certificate rcgen made, asking every client for one, and answering each
+    /// request on a connection of its own.
+    struct TlsPeer {
+        port: u16,
+        /// The SHA-256 of the certificate it presents, as it would announce it.
+        fingerprint: String,
+        seen: Arc<Mutex<Seen>>,
+    }
+
+    impl TlsPeer {
+        /// The peer as peers.json lists it, announcing `fingerprint`.
+        fn listed(&self, fingerprint: &str) -> Value {
+            json!({
+                "alias": "stand-in", "fingerprint": fingerprint, "address": "127.0.0.1",
+                "port": self.port, "protocol": "https",
+            })
+        }
+
+        /// What it saw, once `count` connections are over.
+        fn after(&self, count: usize) -> MutexGuard<'_, Seen> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let seen = lock(&self.seen);
+                if seen.finished >= count || Instant::now() > deadline {
+                    return seen;
+                }
+                drop(seen);
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    /// LocalSend's rule for a client's certificate (client_cert_verifier.rs):
+    /// one is required, and one that parses, is in date and is correctly
+    /// self-signed is taken -- checked here by holding it to itself as its
+    /// own authority, which webpki does all three of.
+    #[derive(Debug)]
+    struct AnySelfSigned {
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        seen: Arc<Mutex<Seen>>,
+    }
+
+    impl rustls::server::danger::ClientCertVerifier for AnySelfSigned {
+        fn client_auth_mandatory(&self) -> bool {
+            true
+        }
+
+        fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+            &[]
+        }
+
+        fn verify_client_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            now: UnixTime,
+        ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+            let mut itself = rustls::RootCertStore::empty();
+            itself.add(end_entity.clone().into_owned())?;
+            let verified = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(itself),
+                Arc::clone(&self.provider),
+            )
+            .build()
+            .map_err(|e| rustls::Error::General(e.to_string()))?
+            .verify_client_cert(end_entity, &[], now)?;
+            lock(&self.seen).client_certs.push(Pin::of(end_entity).to_string());
+            Ok(verified)
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            let algorithms = &self.provider.signature_verification_algorithms;
+            rustls::crypto::verify_tls12_signature(message, cert, dss, algorithms)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            let algorithms = &self.provider.signature_verification_algorithms;
+            rustls::crypto::verify_tls13_signature(message, cert, dss, algorithms)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.provider.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    fn key_der(key: &rcgen::KeyPair) -> PrivateKeyDer<'static> {
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()))
+    }
+
+    fn tls_peer() -> TlsPeer {
+        let key = rcgen::KeyPair::generate().expect("a key");
+        let cert = rcgen::CertificateParams::default().self_signed(&key).expect("a certificate");
+        tls_peer_presenting(cert.der().clone(), key_der(&key))
+    }
+
+    /// A stand-in presenting `cert`, and signing its handshakes with `key`,
+    /// which need not be the certificate's: through a resolver, since
+    /// `with_single_cert` refuses a key that is not.
+    fn tls_peer_presenting(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> TlsPeer {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let signing = provider.key_provider.load_private_key(key).expect("a signing key");
+        let fingerprint = Pin::of(&cert).to_string();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let verifier = AnySelfSigned { provider: Arc::clone(&provider), seen: Arc::clone(&seen) };
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_client_cert_verifier(Arc::new(verifier))
+            .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
+                rustls::sign::CertifiedKey::new(vec![cert], signing),
+            )));
+        let config = Arc::new(config);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        let port = listener.local_addr().expect("its address").port();
+        let (shared, own) = (Arc::clone(&seen), fingerprint.clone());
+        thread::spawn(move || {
+            for tcp in listener.incoming().flatten() {
+                lock(&shared).accepted += 1;
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+                if let Ok(server) = rustls::ServerConnection::new(Arc::clone(&config)) {
+                    answer_over_tls(&mut StreamOwned::new(server, tcp), &shared, &own);
+                }
+                lock(&shared).finished += 1;
+            }
+        });
+        TlsPeer { port, fingerprint, seen }
+    }
+
+    /// One request, read through the TLS -- so nothing of it is read unless
+    /// the handshake holds -- and answered as LocalSend answers, with its
+    /// rule for a claimed fingerprint: a prepare-upload whose sender claims
+    /// one its certificate does not bear out is refused, 403 (v2.rs).
+    fn answer_over_tls(
+        tls: &mut StreamOwned<rustls::ServerConnection, TcpStream>,
+        seen: &Mutex<Seen>,
+        own: &str,
+    ) {
+        // More of the request, counted as it is read; false at its end, or
+        // where the TLS failed, the handshake among it.
+        fn more(
+            tls: &mut StreamOwned<rustls::ServerConnection, TcpStream>,
+            bytes: &mut Vec<u8>,
+            seen: &Mutex<Seen>,
+        ) -> bool {
+            let mut chunk = [0u8; 16 * 1024];
+            match tls.read(&mut chunk) {
+                Ok(0) | Err(_) => false,
+                Ok(n) => {
+                    lock(seen).read += n;
+                    bytes.extend_from_slice(&chunk[..n]);
+                    true
+                }
+            }
+        }
+
+        let mut bytes = Vec::new();
+        let head = loop {
+            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end;
+            }
+            if !more(tls, &mut bytes, seen) {
+                return;
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes[..head]).into_owned();
+        let target = text.split(' ').nth(1).unwrap_or("").to_string();
+        let length = text
+            .split("\r\n")
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while bytes.len() < head + 4 + length {
+            if !more(tls, &mut bytes, seen) {
+                return;
+            }
+        }
+        let body = bytes[head + 4..].to_vec();
+        let presented = tls.conn.peer_certificates().and_then(|c| c.first()).map(|c| Pin::of(c));
+        let certificate = presented.map(|pin| pin.to_string());
+        lock(seen).requests.push(Asked { target: target.clone(), body: body.clone(), certificate });
+
+        let path = target.split('?').next().unwrap_or("");
+        let (code, reply) = if path == format!("{API}/register") {
+            (200, json!({"alias": "stand-in", "version": "2.1", "fingerprint": own}).to_string())
+        } else if path == format!("{API}/prepare-upload") {
+            let offer: PrepareBody = serde_json::from_slice(&body).unwrap_or_default();
+            let claim = offer.info.get("fingerprint").and_then(Value::as_str).unwrap_or("");
+            let files = offer.files.unwrap_or_default();
+            if presented.map(|cert| cert.to_string().eq_ignore_ascii_case(claim)) == Some(false) {
+                (
+                    403,
+                    json!({"message": "Fingerprint does not match the client certificate"})
+                        .to_string(),
+                )
+            } else {
+                let mut tokens = Ordered::default();
+                for (id, _) in files.iter() {
+                    tokens.push(id.clone(), json!(format!("token-{id}")));
+                }
+                let reply = SessionReply { session_id: "session-1", files: &tokens };
+                (200, serde_json::to_string(&reply).unwrap_or_default())
+            }
+        } else if path == format!("{API}/upload") || path == format!("{API}/cancel") {
+            (200, String::new())
+        } else {
+            (404, String::new())
+        };
+        let answer = format!(
+            "HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{reply}",
+            reason(code),
+            reply.len()
+        );
+        let _ = tls.write_all(answer.as_bytes());
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+    }
+
+    /// The peer as `send` and `cancel` reach it, listed with `fingerprint`.
+    fn reaching(peer: &TlsPeer, fingerprint: &str) -> (Target, ureq::Agent) {
+        let target = Target::of(&peer.listed(fingerprint)).expect("a peer that can be reached");
+        let agent = target.agent(Duration::from_secs(10)).expect("an agent for it");
+        (target, agent)
+    }
+
+    #[test]
+    fn an_https_peer_with_the_certificate_it_announced_is_reached_with_this_machines() {
+        let peer = tls_peer();
+        let (target, agent) = reaching(&peer, &peer.fingerprint);
+        assert!(target.base.starts_with("https://127.0.0.1:"), "{}", target.base);
+        let reply =
+            register_with(&agent, &target.base, &device_info(DEFAULT_PORT)).expect("registered");
+        assert_eq!(reply["fingerprint"], json!(peer.fingerprint), "the answer is the peer's");
+
+        let seen = peer.after(1);
+        let ours = &identity().expect("this machine's certificate").fingerprint;
+        assert_eq!(
+            seen.client_certs.as_slice(),
+            std::slice::from_ref(ours),
+            "the peer was shown this machine's certificate, and verified it"
+        );
+        assert_eq!(seen.requests.len(), 1);
+        assert_eq!(seen.requests[0].target, format!("{API}/register"));
+        assert_eq!(seen.requests[0].certificate.as_ref(), Some(ours));
+    }
+
+    #[test]
+    fn a_peer_with_another_certificate_is_refused_before_a_byte_of_the_request() {
+        let peer = tls_peer();
+        let announced = Pin::of(b"the certificate the peer announced").to_string();
+        let (target, agent) = reaching(&peer, &announced);
+        let error = register_with(&agent, &target.base, &device_info(DEFAULT_PORT))
+            .expect_err("a certificate that is not the one announced")
+            .to_string();
+        assert!(error.starts_with("certificate mismatch:"), "said as what it is: {error}");
+        assert!(error.contains(&announced) && error.contains(&peer.fingerprint), "{error}");
+
+        let seen = peer.after(1);
+        assert_eq!(seen.accepted, 1, "the peer was dialled");
+        assert_eq!((seen.read, seen.requests.len()), (0, 0), "and read nothing of the request");
+        assert!(seen.client_certs.is_empty(), "nor was shown this machine's certificate");
+    }
+
+    #[test]
+    fn a_fingerprint_announced_in_lower_case_holds_the_peer_to_the_same_certificate() {
+        let peer = tls_peer();
+        let (target, agent) = reaching(&peer, &peer.fingerprint.to_ascii_lowercase());
+        assert_eq!(target.pin, Pin::parse(&peer.fingerprint));
+        register_with(&agent, &target.base, &device_info(DEFAULT_PORT)).expect("reached");
+        assert_eq!(peer.after(1).requests.len(), 1);
+    }
+
+    #[test]
+    fn an_https_peer_with_no_fingerprint_to_hold_it_to_is_refused_before_it_is_dialled() {
+        let peer = tls_peer();
+        let short = "a".repeat(63);
+        let unheard = Pin::of(b"x").to_string().replace('A', "G");
+        for fingerprint in ["", "not a fingerprint", short.as_str(), unheard.as_str()] {
+            let refused = Target::of(&peer.listed(fingerprint));
+            assert_eq!(refused, Err(Unreachable::Fingerprint), "{fingerprint:?}");
+        }
+        let mut unannounced = peer.listed("");
+        unannounced.as_object_mut().expect("an object").remove("fingerprint");
+        assert_eq!(Target::of(&unannounced), Err(Unreachable::Fingerprint));
+        assert_eq!(lock(&peer.seen).accepted, 0, "nothing was dialled");
+
+        // Plain http has nothing to check, and is reached as it always was.
+        let mut plain = peer.listed("");
+        plain["protocol"] = json!("http");
+        assert_eq!(Target::of(&plain).map(|t| t.pin), Ok(None));
+    }
+
+    #[test]
+    fn an_https_announcement_is_answered_by_its_scheme_held_to_its_fingerprint() {
+        let peer = tls_peer();
+        // Naming an address of its own, which the answer never goes to.
+        let message = json!({
+            "alias": "stand-in", "fingerprint": peer.fingerprint, "port": peer.port,
+            "protocol": "https", "address": "203.0.113.9", "announce": true,
+        });
+        let answering = announcer("127.0.0.1", &message);
+        assert_eq!(
+            Target::of(&answering),
+            Ok(Target {
+                base: format!("https://127.0.0.1:{}{API}", peer.port),
+                pin: Pin::parse(&peer.fingerprint),
+            })
+        );
+
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a socket");
+        reply(&socket, &answering, &device_info(DEFAULT_PORT));
+        let seen = peer.after(1);
+        let ours = identity().expect("this machine's certificate").fingerprint.clone();
+        assert_eq!(seen.requests.len(), 1, "registered over https");
+        assert_eq!(seen.requests[0].target, format!("{API}/register"));
+        assert_eq!(seen.requests[0].certificate, Some(ours));
+    }
+
+    #[test]
+    fn an_agent_made_for_plain_http_never_reaches_an_https_address() {
+        let peer = tls_peer();
+        let error = peer_agent(Duration::from_secs(10), None)
+            .post(format!("https://127.0.0.1:{}{API}/register", peer.port))
+            .send(&b"{}"[..])
+            .expect_err("refused");
+        assert!(matches!(error, ureq::Error::Tls(_)), "{error}");
+        let seen = peer.after(1);
+        assert_eq!((seen.read, seen.requests.len()), (0, 0), "nothing of a request was written");
+    }
+
+    #[test]
+    fn a_peer_presenting_the_announced_certificate_without_its_key_is_refused() {
+        // A certificate is public: anyone who dialled the peer holds a copy.
+        // What tells the peer from a device that copied it is the
+        // handshake's signature, which only the certificate's key can make.
+        let key = rcgen::KeyPair::generate().expect("a key");
+        let genuine = rcgen::CertificateParams::default().self_signed(&key).expect("a certificate");
+        let other = rcgen::KeyPair::generate().expect("another key");
+        let impostor = tls_peer_presenting(genuine.der().clone(), key_der(&other));
+        let (target, agent) = reaching(&impostor, &Pin::of(genuine.der()).to_string());
+        let error = register_with(&agent, &target.base, &device_info(DEFAULT_PORT))
+            .expect_err("a handshake signed with another key");
+        let seen = impostor.after(1);
+        assert_eq!((seen.read, seen.requests.len()), (0, 0), "nothing was sent: {error}");
+    }
+
+    #[test]
+    fn a_send_reaches_an_https_peer_claiming_the_certificate_it_presents() {
+        let peer = tls_peer();
+        let (target, agent) = reaching(&peer, &peer.fingerprint);
+        let mut files = Ordered::default();
+        files.push(
+            "file-1".into(),
+            json!({"id": "file-1", "fileName": "note.txt", "size": 5, "fileType": "text/plain"}),
+        );
+        let offer = |info: &DeviceInfo| {
+            serde_json::to_vec(&PrepareRequest { info, files: &files }).expect("a body")
+        };
+
+        // This device as it announces itself, claimed over a certificate
+        // with another fingerprint: refused, as LocalSend refuses it.
+        let error = prepare_upload(&agent, &target.base, &offer(&device_info(DEFAULT_PORT)), None)
+            .expect_err("a claim the certificate does not bear out");
+        assert!(matches!(error, PeerError::Request(ureq::Error::StatusCode(403))), "{error}");
+
+        // As `send` names it to an https peer: by the certificate.
+        let info = sender_info(&target).expect("this device, as an https peer reads it");
+        let ours = identity().expect("this machine's certificate").fingerprint.clone();
+        assert_eq!(info.fingerprint, ours);
+        let session = prepare_upload(&agent, &target.base, &offer(&info), Some("1234"))
+            .expect("accepted")
+            .expect("a session");
+        let id = session.session_id.as_str().expect("a session id").to_string();
+        let files = session.files.expect("files accepted");
+        let token = files.get("file-1").and_then(Value::as_str).expect("a token");
+        upload_file(&agent, &target.base, &id, "file-1", token, 5, &mut &b"hello"[..])
+            .expect("uploaded");
+        cancel_session(&agent, &target.base, &id).expect("cancelled");
+
+        let seen = peer.after(4);
+        let asked: Vec<&str> = seen.requests.iter().map(|asked| asked.target.as_str()).collect();
+        assert_eq!(asked.len(), 4, "{asked:?}");
+        assert_eq!(asked[1], format!("{API}/prepare-upload?pin=1234"));
+        assert_eq!(asked[2], format!("{API}/upload?sessionId={id}&fileId=file-1&token={token}"));
+        assert_eq!(asked[3], format!("{API}/cancel?sessionId={id}"));
+        assert_eq!(seen.requests[2].body, b"hello", "the file, through the TLS");
+        assert!(
+            seen.requests.iter().all(|asked| asked.certificate.as_ref() == Some(&ours)),
+            "every request on a connection with this machine's certificate: {:?}",
+            seen.requests
+        );
+        assert!(!seen.client_certs.is_empty(), "which the peer verified");
+        assert!(seen.client_certs.iter().all(|cert| *cert == ours), "{:?}", seen.client_certs);
     }
 }

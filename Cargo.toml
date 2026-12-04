@@ -32,11 +32,36 @@ resolver = "3"
 # there: the program writes its ordered objects through a type of its own and
 # leaves the rest to sort, and a feature that kept every map's order would
 # change the order of every state.json it writes.
+#
+# UREQ IS PINNED EXACTLY. A peer that announces https is reached through a
+# connector of this program's own, which holds the peer to the certificate it
+# announced and presents this machine's: ureq's TlsConfig takes a client
+# certificate, but has no room for a verifier of the caller's own, and the
+# pin is one. The connector is built on ureq's `unversioned::transport` API,
+# which ureq exempts from semver and may change in any minor release. A
+# caret requirement would let `cargo update` take a ureq whose transport API
+# moved, and the build would break, or keep building around a change in what
+# a connector is handed. Moving to another ureq is a decision, made here, with
+# that API read again.
+#
+# rustls is the version Cargo.lock holds for ureq, named directly because the
+# connector builds its own ClientConfig and verifier; without default
+# features, which would add aws-lc-rs, and with exactly the features ureq
+# already builds it with, so there is one build of it and not two. rcgen makes
+# the certificate this program presents to an https peer, in memory, as a run
+# starts to need one: without default features, with ring alone for its
+# crypto, the provider rustls already builds, and no PEM, since nothing is
+# written out. Its ring feature names x509-parser weakly, `x509-parser?/verify`,
+# and Cargo writes a crate named that way into Cargo.lock though nothing turns
+# it on: x509-parser and the crates under it are listed there, and fetched,
+# and never built, as cookie_store and its crates are through ureq's json.
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 libc = "0.2.191"
-ureq = { version = "3.5.2", default-features = false, features = ["rustls", "json", "gzip"] }
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls", "json", "gzip"] }
+rustls = { version = "0.23.47", default-features = false, features = ["logging", "std", "tls12", "ring"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
