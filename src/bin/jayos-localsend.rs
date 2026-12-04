@@ -3266,6 +3266,17 @@ fn announcer(address: &str, message: &Value) -> Value {
 /// fallback. Replying only over UDP -- which an earlier version of this did
 /// -- leaves any peer that ignores UDP replies unaware we exist, and
 /// discovery then looks one-directional for no visible reason.
+///
+/// Where the register fails, the fallback the spec allows, "a Multicast/UDP
+/// message": this device's info with `announce` false, sent to the group,
+/// where every device listens. An earlier version sent it to the announcer's
+/// address and the port it announced, which is its HTTP server's -- the
+/// server that has just failed to answer -- and not where it listens for
+/// UDP, so the answer reached nothing. LocalSend's app sent its own fallback
+/// to the group while it had one (its multicast service at v1.8.0 and
+/// v1.15.4). The answer comes back to this socket too, since the group loops
+/// back to its own members, and `listen` passes over it as it passes over
+/// this device's announcements: it carries this device's fingerprint.
 fn reply(socket: &UdpSocket, announcer: &Value, info: &DeviceInfo) {
     let registered = Target::of(announcer)
         .map_err(|why| why.to_string())
@@ -3274,14 +3285,12 @@ fn reply(socket: &UdpSocket, announcer: &Value, info: &DeviceInfo) {
             register_with(&agent, &target.base, info).map_err(|e| e.to_string())
         });
     let Err(why) = registered else { return };
-    debug(format_args!("could not register with an announcer, so answering by UDP: {why}"));
+    debug(format_args!("could not register with an announcer, so answering to the group: {why}"));
 
-    // HTTP unreachable: fall back to the UDP response the spec allows.
     let payload = Announcement { info, announce: false };
     let Ok(bytes) = serde_json::to_vec(&payload) else { return };
-    let address = announcer.get("address").and_then(Value::as_str).unwrap_or_default();
-    if let Err(e) = socket.send_to(&bytes, (address, peer_port(announcer))) {
-        debug(format_args!("udp reply to {address} failed: {e}"));
+    if let Err(e) = socket.send_to(&bytes, (MULTICAST_GROUP, DEFAULT_PORT)) {
+        debug(format_args!("udp reply to the group failed: {e}"));
     }
 }
 

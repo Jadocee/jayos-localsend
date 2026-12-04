@@ -14,6 +14,12 @@ tests/shell's suites.
                                      the requests `send` and `cancel` make
                                      until killed, each one's path and the
                                      bytes of its body a line of LOG
+    python3 -I net.py announce GROUP PORT FINGERPRINT SECONDS [EXPECTED...]
+                                     announce a device whose HTTP API nothing
+                                     serves, and print, a line of JSON each,
+                                     the datagrams that reach GROUP:PORT for
+                                     SECONDS, or until every EXPECTED
+                                     fingerprint has answered
 
 Exit 0 when done, 1 when the kernel refused, with its reason on stderr.
 
@@ -41,6 +47,14 @@ grants every file offered, takes every upload, and writes down what came,
 with none of the checks a real receiver makes. The standard library's HTTP
 server is enough for that, and HTTP/1.0, its default, closes each connection
 after its answer.
+
+WHY AN ANNOUNCER THAT LISTENS ON THE GROUP'S ADDRESS. A device that cannot
+be registered with is answered by a datagram, and what a suite asks is where
+it goes. A socket bound to the group's address, where the daemons bind
+0.0.0.0, is handed only the datagrams sent to the group: an answer sent to
+the announcer's own address could not reach it, so one that does was sent to
+the group. The port the announcement names is held without listening, so the
+register the answer falls back from is refused at once.
 """
 
 import ctypes
@@ -51,6 +65,7 @@ import signal
 import socket
 import struct
 import sys
+import time
 
 SIOCADDRT = 0x890B
 SIOCGIFFLAGS = 0x8913
@@ -146,6 +161,55 @@ def peer(log):
     server.serve_forever()
 
 
+def announce(group, port, fingerprint, seconds, expected):
+    refused = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    refused.bind(("0.0.0.0", 0))
+    heard = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    # Beside the daemons, which hold the port with both.
+    heard.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    heard.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    heard.bind((group, port))
+    membership = struct.pack("4s4s", socket.inet_aton(group), socket.inet_aton("0.0.0.0"))
+    heard.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership)
+
+    message = {
+        "alias": "stand-in",
+        "version": "2.1",
+        "deviceModel": "stand-in",
+        "deviceType": "desktop",
+        "fingerprint": fingerprint,
+        "port": refused.getsockname()[1],
+        "protocol": "http",
+        "download": False,
+        "announce": True,
+    }
+    sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+    sender.sendto(json.dumps(message).encode(), (group, port))
+
+    waiting = set(expected)
+    deadline = time.monotonic() + seconds
+    while not expected or waiting:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        heard.settimeout(left)
+        try:
+            data, _ = heard.recvfrom(65536)
+        except socket.timeout:
+            break
+        try:
+            answer = json.loads(data)
+        except ValueError:
+            continue
+        # Its own announcement comes back to it through the group.
+        if not isinstance(answer, dict) or answer.get("fingerprint") == fingerprint:
+            continue
+        print(json.dumps(answer), flush=True)
+        if answer.get("announce") is False:
+            waiting.discard(answer.get("fingerprint"))
+
+
 def main(argv):
     try:
         if argv[1:] == ["loopback"]:
@@ -156,8 +220,14 @@ def main(argv):
             held(False, int(argv[2]))
         elif len(argv) == 3 and argv[1] == "peer":
             peer(argv[2])
+        elif len(argv) >= 6 and argv[1] == "announce" and argv[3].isdigit() and argv[5].isdigit():
+            announce(argv[2], int(argv[3]), argv[4], int(argv[5]), argv[6:])
         else:
-            print("usage: net.py loopback | listen | hold PORT | peer LOG", file=sys.stderr)
+            print(
+                "usage: net.py loopback | listen | hold PORT | peer LOG"
+                " | announce GROUP PORT FINGERPRINT SECONDS [EXPECTED...]",
+                file=sys.stderr,
+            )
             return 2
     except OSError as error:
         print(f"net.py: {error}", file=sys.stderr)

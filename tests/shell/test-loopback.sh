@@ -19,8 +19,11 @@
 # accepted and declined through the decision file as the island writes it,
 # with a checksum, a file three chunks long, and a name already taken; and
 # `share`, the page, `prepare-download`, a download and `unshare`, against the
-# daemon serving them. What each prints, and each file under $RUN/localsend
-# the island and the page read, is held to contract/.
+# daemon serving them; and an announcement neither daemon can register with,
+# from a stand-in listening on the group's own address, which their answers
+# reach only if they are sent to the group. What each prints, and each file
+# under $RUN/localsend that JayOS's island and doctor read, is held to
+# contract/.
 #
 # A NETWORK OF ITS OWN. The daemon joins 224.0.0.167 and announces the machine
 # there, and discover's subnet scan probes the networks it is on: run on the
@@ -442,6 +445,26 @@ ST=$(run_as alpha cancel)
 check "exit 0, said, and alpha's state says cancelled" '0|{"message":"cancelled","ok":true}|cancelled' \
     "$ST|$(cat "$WORK/out")|$(jq -r .state "$A/state.json")"
 check "and its envelope carries only keys reply-keys.txt names" "" "$(unlisted_keys "$CONTRACT/reply-keys.txt" "$WORK/out")"
+
+echo
+echo "an announcement nobody can register with, answered through the group"
+# A stand-in announces a device whose HTTP port refuses every connection, and
+# listens on a socket bound to the group's own address, which the kernel hands
+# only what is sent to the group: alpha's and beta's registers fail, and
+# their answers, the protocol's UDP fallback, reach it only if they were sent
+# there rather than to the stand-in's address.
+GROUP=$(sed -n 's/^group //p' "$CONTRACT/network.txt")
+STAND_IN=$(fingerprint stand-in)
+python3 -I "$NET" announce "$GROUP" "$DEFAULT" "$STAND_IN" 10 "$FA" "$FB" > "$WORK/answers" 2>"$WORK/answers.err"
+answered() { # answered <fingerprint>: its answers, announce false, as alias|port
+    jq -r --arg f "$1" 'select(.fingerprint == $f and .announce == false) | "\(.alias)|\(.port)"' \
+        "$WORK/answers" 2>/dev/null | sort -u | paste -sd' ' -
+}
+check "alpha answers to the group, announce false, saying it is alpha at its own port" "alpha|$PA" "$(answered "$FA")"
+check "and beta the same" "beta|$PB" "$(answered "$FB")"
+[[ -s "$WORK/answers.err" ]] && printf '         the stand-in said: %s\n' "$(head -c 300 "$WORK/answers.err")"
+check "neither lists itself, though its answer comes back to it through the group" "no|no" \
+    "$(found "$A" "$FA" && echo yes || echo no)|$(found "$B" "$FB" && echo yes || echo no)"
 
 for device in alpha beta; do
     check "$device's daemon ran to the end, and is stopped by the suite, not by a fault" "running" \
