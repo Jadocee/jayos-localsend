@@ -14,10 +14,13 @@ or on another program's code, read and not run.
 The program came here from JayOS's Rust workspace, where it replaced a Python
 script; its comments still compare it with that script, which is where
 several of its limits come from. Its behaviour, its output, its statuses and
-its files are what they were there: **run**, by both suites below passing
-over JayOS's own build of it at commit abfe1c6b, which it moved from, and by
-forty command lines that print, exit and leave files byte for byte alike
-through both builds.
+its files were what they were there when it moved: **run**, by both suites
+below passing over JayOS's own build of it at commit abfe1c6b, which it moved
+from, and by forty command lines that print, exit and leave files byte for
+byte alike through both builds. Three things have changed since, each said
+below where it belongs: a peer that announces `https` is held to the
+certificate it announced, no request to a peer goes through a proxy, and the
+UDP answer to an announcement goes to the group.
 
 ## The verbs
 
@@ -53,17 +56,35 @@ port 53317, as it starts and every `--interval` seconds after (5 by default),
 with a time to live of one hop, and listens there on a socket that shares the
 port with SO_REUSEPORT, so the LocalSend app can hold it at the same time. An
 announcement it hears is a peer; one that asks for an answer is answered over
-HTTP first, `POST /api/localsend/v2/register` with this device's info, as
-the protocol's section 3.1 orders it. Where that fails, the answer is a UDP
-datagram sent to the announcer's address and the port it announced, which
-3.1 allows as "a Multicast/UDP message" without saying where to. Where
-nothing has been heard after the first interval, it asks every address of
-each local network's /24 once, by `register` -- section 3.2's legacy method,
-for networks that drop multicast -- unless `--no-scan` says not to. **Run**:
-`test-loopback.sh`, two daemons that find each other by multicast and
-register with each other, in a network of their own. **Read**: a real LAN's
-multicast, which no test here reaches; the UDP fallback, which the suite
-never needs, since its daemons answer each other's `register`; and the
+HTTP first, `POST /api/localsend/v2/register` with this device's info, as the
+protocol's section 3.1 orders it, by the scheme the announcer announced and,
+for `https`, held to its certificate as `send` is (below). Where that fails,
+the answer is a UDP datagram, this device's info with `announce` false, sent
+to the group and its port, where every device listens: 3.1 allows it as "a
+Multicast/UDP message" without saying where to, and LocalSend's app, while it
+still had the fallback, sent its own to the group (its multicast service,
+`lib/provider/network/multicast_provider.dart` at v1.8.0, commit 7c43eb8, and
+`common/lib/src/discovery/multicast_discovery.dart` at v1.15.4, commit
+fd8140b, both read). An earlier version sent the answer to the announcer's
+address and the port it announced, which is its HTTP server's -- the one that
+had just failed to answer -- and not where it listens for UDP, so the answer
+reached nothing. The answer comes back to the daemon through the group, and it
+passes over it, as over its own announcements, by its fingerprint. LocalSend's
+current code answers no announcement by UDP, and takes every datagram it hears
+for one to register with (`packages/core/src/multicast/mod.rs` and
+`packages/core/src/discovery/mod.rs` at commit 0b4639a, read). Where nothing
+has been heard after the first interval, it asks every address of each local
+network's /24 once, by `register` -- section 3.2's legacy method, for networks
+that drop multicast -- unless `--no-scan` says not to. The scan asks over
+`http` alone: a device that serves only `https`, as a LocalSend app with its
+encryption on does, is not found by it, since a probe has no announced
+fingerprint to hold a certificate to. **Run**: `test-loopback.sh`, two daemons
+that find each other by multicast and register with each other, in a network
+of their own; and a stand-in announcing a device whose register refuses every
+connection, listening on a socket bound to the group's own address, which the
+kernel hands only what is sent to the group: both daemons' answers reach it,
+`announce` false, naming each daemon and its port, and neither daemon lists
+itself. **Read**: a real LAN's multicast, which no test here reaches; and the
 legacy scan against real hosts: the suite's network has no address but
 loopback's, so the scan has nothing to ask.
 
@@ -100,7 +121,8 @@ stripped of control characters before it is kept: the alias, the model and
 the type to 128 bytes and an ellipsis, the fingerprint to 128 bytes; a port
 that is not one is 53317; and the scheme is `http` unless the peer says
 `https`, so that nothing a peer announces can become the host a file is sent
-to. The table holds 256 peers,
+to. An `https` peer's fingerprint is kept as it came, within that bound,
+since it is what the peer's certificate is held to. The table holds 256 peers,
 the stalest giving way. **Run**: the unit tests of each bound, the table's
 cap, the port and the scheme, and `test-loopback.sh`'s peers.json.
 
@@ -160,19 +182,69 @@ peer that does not answer.
 and gives up waiting after five seconds; it says `cancelled` either way.
 **Run**: `test-cli.sh`, with no session and with a peer that does not answer.
 
-**Read**: a peer that announces `https`. The program checks its certificate
-against the web's roots. The protocol's section 2 makes an app's fingerprint
-in that mode the hash of its certificate, and section 5 says browsers reject
-the app's certificates as self-signed, so a send to a LocalSend app with its
-encryption on is refused at its certificate and says so. Receiving from one
-is unaffected: it sends to the `http` this device announces. No https peer
-has been run here.
+**A peer that announces `https`** -- a LocalSend app with its encryption on,
+which is its default -- is reached through TLS that holds it to the
+certificate it announced, for every request to it: `register`,
+`prepare-upload`, `upload` and `cancel`. The SHA-256 of the certificate's DER
+must be the fingerprint the peer announced, read in either case, whatever name
+or address the certificate carries, as LocalSend's own client holds a peer:
+the protocol's section 2 makes the fingerprint in that mode the certificate's
+hash, and the certificates are self-signed, so no authority can vouch for one.
+It is checked inside the handshake, so a device with any other certificate is
+refused before a byte of the request is written, and `send` names the
+certificate mismatch and both fingerprints; and the handshake's signature is
+checked against that certificate as any is, so a device that presents the
+certificate without its key gets no further. A peer listed as `https` with a
+fingerprint that is not 64 hex digits is refused before it is dialled, and
+`send` says so. A plain `http` peer is reached as before.
 
-**Read**: a proxy. The HTTP client, ureq, takes `ALL_PROXY`, `HTTPS_PROXY`
-and `HTTP_PROXY`, in either case, and `NO_PROXY` from the environment, so a
-proxy named there carries `send`'s, `cancel`'s and the daemon's requests to
-peers; the suites run the program with none. That is ureq's default, from
-its source, and was so in JayOS.
+Each request to an `https` peer presents a certificate of this machine's, as
+LocalSend's server requires unless it is serving its web page, taking any that
+parses, is in date and is correctly self-signed: an ECDSA P-256 key and a
+certificate it signs, made in memory the first time a run reaches an `https`
+peer and never written to a file. A peer reads the sender as whoever holds
+that key, and a LocalSend app that marked a device a favourite can take its
+transfers without asking; a key in a file would be one whoever read it could
+send as. What that costs is a lasting identity over `https`, so a transfer to
+such a peer is asked about on the other side. The `prepare-upload` names this
+machine by the certificate's fingerprint, since LocalSend's server answers 403
+to a sender whose claim its certificate does not bear out; `register` names it
+by the fingerprint it announces, which that server answers and does not
+record, learning of this device from its announcements instead, as of any
+device -- by the certificate's, it would be listed twice, once under a
+fingerprint that changes every run. Receiving from an `https` peer is
+unaffected: it sends to the `http` this device announces.
+
+**Run**: the crate's tests, against a rustls server on loopback with a
+certificate rcgen makes, which requires a client's certificate and, as
+LocalSend's server does, takes one that is in date and correctly self-signed,
+checked by holding it to itself as its own authority: the announced
+fingerprint reaches it with this machine's certificate, in upper case or
+lower; another is refused with nothing of the request read; the announced
+certificate presented without its key is refused the same way; a malformed
+fingerprint is refused before anything is dialled; an agent made for plain
+`http` refuses an `https` address; the answer to an `https` announcement
+registers over `https`, at the address the announcement came from; and a
+`prepare-upload`, an `upload` and a `cancel` reach it in turn, the announced
+fingerprint refused with 403 where the certificate's is taken. `test-cli.sh`:
+a peer listed as `https` with no fingerprint to hold it to, and one at a
+receiver that speaks no TLS, which reads nothing of the request. **Read**: a
+LocalSend app, from LocalSend's code at commit 0b4639a --
+`packages/core/src/http/client/server_cert_verifier.rs`,
+`packages/core/src/http/server/common/client_cert_verifier.rs`,
+`packages/core/src/http/server/mod.rs` and `v2.rs`,
+`packages/core/src/crypto/cert.rs` and `packages/core/tests/v2_tls_pinning.rs`
+-- read and not run. No LocalSend app has been sent to here.
+
+**No proxy.** A request to a peer never goes through a proxy, whatever the
+environment names. The HTTP client, ureq, takes `ALL_PROXY`, `HTTPS_PROXY` and
+`HTTP_PROXY`, in either case, and `NO_PROXY` from the environment by default,
+and an earlier version left it to: a proxy set for the web in the session
+JayOS starts the program in carried `send`'s, `cancel`'s and the daemon's
+requests to devices on this network, where it could not reach them, and saw
+the names of the files on the way. **Run**: `test-cli.sh`, a `send` and a
+`cancel` with all six naming a port nothing serves, both reaching the receiver
+`tests/shell/lib/net.py` stands in for. **Read**: a real proxy.
 
 ## Sharing to a browser
 
@@ -230,15 +302,20 @@ its own order. Each state writes some of `contract/state-keys.txt`'s keys:
 | `cancelled` | `peer`, from a peer's cancel; none, from `cancel` |
 | `failed` | `peer`, `error`, and `file` where one file failed |
 
-JayOS's island draws its accept and decline prompt for every `pending`, a
-send's included, and reads an `index` beside `total` for its percentage where
-there is no `percent`, which this program does not write. Its island and page
-build `$RUN/localsend` themselves rather than through Paths.qml's
-`getRunDir`, so `QS_RUN_LOCALSEND` set for the program alone would part them.
-**Run**: `test-loopback.sh` holds every file a daemon, `discover`, `send` and
-`share` wrote to the contract's lists, and `test-cli.sh` the files `status`
-reads back. **Read**: the island, the page and the doctor reading them, which
-are JayOS's, held there to the copy of `contract/` it vendors.
+JayOS's island asks nothing for a send this machine offered, the `pending`
+with `direction` `send`, and reads its percentage from `percent` alone.
+JayOS finds the directory as this program does. The island's service, which
+watches state.json, and its accept and decline buttons, which write
+`decision`, take it from Paths.qml's `getRunPath("localsend")`, which reads
+`QS_RUN_LOCALSEND` first, as `getRunDir` does, and never makes the
+directory, so the directory is the one this program makes; the doctor takes
+it from `${QS_RUN_LOCALSEND:-$QS_RUNTIME/quickshell/localsend}`; and the
+LocalSend page builds no path to it, and asks `status`. **Run**:
+`test-loopback.sh` holds every file a daemon, `discover`, `send` and `share`
+wrote to the contract's lists, and `test-cli.sh` the files `status` reads
+back. **Read**: the island and the doctor reading them, and the page reading
+`status`, which are JayOS's, held there to the copy of `contract/` it
+vendors.
 
 ## Settings
 
@@ -265,19 +342,30 @@ defaults and the Android claim, from the protocol's section 1.
 
 ## What has run, and what has only been read
 
-Run, in a container that is not Arch: `cargo test`, 70 cases in the program
+Run, in a container that is not Arch: `cargo test`, 79 cases in the program
 and 32 in `src/support/`, among them two end to end over a socket on
-loopback; `tests/shell/test-cli.sh`, 83 cases over the built program;
-`tests/shell/test-loopback.sh`, 57 cases, with the daemons in a user, network,
+loopback and eight with a rustls server on loopback standing in for an
+https peer; `tests/shell/test-cli.sh`, 89 cases over the built program;
+`tests/shell/test-loopback.sh`, 60 cases, with the daemons in a user, network,
 UTS and PID namespace of their own, laid out for multicast without `ip`;
 `tests/shell/test-packaging.sh` and `tests/shell/test-release.sh`, which
-`docs/RELEASES.md` describes; rustfmt, Clippy and ShellCheck clean; the crate
-built and tested with Rust 1.88, its `rust-version`; both suites, and forty
-command lines byte for byte, over JayOS's own build of the program; and a
-mutation of each of forty-one things the checks exist to catch, of which every
-one changing what the program does was caught.
+`docs/RELEASES.md` describes; rustfmt and Clippy clean; the crate built and
+tested with Rust 1.88, its `rust-version`; both suites, and forty command
+lines byte for byte, over JayOS's own build of the program, before the three
+changes named at the top; a mutation of each of forty-one things the checks
+exist to catch, of which every one changing what the program does was
+caught; and, over the three changes, a mutation of each of twelve more, every
+one caught: the certificate compared with the pin, the client certificate,
+the handshake's signature, a fingerprint read in either case, a malformed
+one refused, the fingerprint a `prepare-upload` claims, the scheme an
+announcement is answered by, an `https` address refused where no pin was
+given, a mismatch said as itself, the proxy ignored, the group the UDP
+answer goes to, and a daemon passing over its own answer. ShellCheck was
+clean over every script before the three changes, and has not been run over
+the two suites they changed.
 
-Read, not run: another LocalSend implementation, on a phone or a desktop; a
-real network's multicast and its legacy scan; an https peer; a proxy; a
-browser other than curl; and JayOS's own readers of what this prints, which
-its suites hold to the vendored contract.
+Read, not run: another LocalSend implementation, on a phone or a desktop,
+among them one with its encryption on, for which LocalSend's code is read; a
+real network's multicast and its legacy scan; a real proxy; a browser other
+than curl; and JayOS's own readers of what this prints, which its suites
+hold to the vendored contract.
