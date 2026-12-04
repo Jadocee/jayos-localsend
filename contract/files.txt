@@ -1,0 +1,23 @@
+# Every path the jayos-localsend package installs, relative to /, one a line.
+# Written by hand: the package's promise of where things are, which JayOS
+# reads to find its command. A test, tests/shell/test-packaging.sh, runs
+# packaging/steps.sh's package verb and holds what it installs to this list
+# exactly, both ways.
+usr/bin/jayos-localsend
+usr/share/jayos-localsend/contract/README.md
+usr/share/jayos-localsend/contract/VERSION
+usr/share/jayos-localsend/contract/files.txt
+usr/share/jayos-localsend/contract/network.txt
+usr/share/jayos-localsend/contract/offer-keys.txt
+usr/share/jayos-localsend/contract/peer-keys.txt
+usr/share/jayos-localsend/contract/peers-keys.txt
+usr/share/jayos-localsend/contract/port-keys.txt
+usr/share/jayos-localsend/contract/reply-keys.txt
+usr/share/jayos-localsend/contract/runtime.txt
+usr/share/jayos-localsend/contract/share-keys.txt
+usr/share/jayos-localsend/contract/state-keys.txt
+usr/share/jayos-localsend/contract/states.txt
+usr/share/jayos-localsend/contract/status-keys.txt
+usr/share/jayos-localsend/contract/steps.txt
+usr/share/jayos-localsend/contract/verbs.txt
+usr/share/licenses/jayos-localsend/LICENSE
