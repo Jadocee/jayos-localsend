@@ -2678,8 +2678,18 @@ fn announce(socket: &UdpSocket, info: &DeviceInfo) {
     }
 }
 
+/// The agent every request to a peer goes through: `send`'s, `cancel`'s, and
+/// the daemon's, its answers to announcements and its subnet scan.
+///
+/// NO PROXY. ureq's default configuration takes ALL_PROXY, HTTPS_PROXY and
+/// HTTP_PROXY, in either case, and NO_PROXY, from the environment, and the
+/// session JayOS starts this in may carry a proxy set for the web. A peer is
+/// a device on this network, reached by its address: through a proxy the
+/// request fails, since a proxy elsewhere cannot reach a private address,
+/// and on its way it shows the proxy the files' names, the PIN and the
+/// session's tokens.
 fn http_agent(timeout: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(timeout)).build().new_agent()
+    ureq::Agent::config_builder().timeout_global(Some(timeout)).proxy(None).build().new_agent()
 }
 
 /// Spec 3.1: the primary reply to an announcement.

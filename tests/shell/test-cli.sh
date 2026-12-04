@@ -22,14 +22,15 @@
 # a setup that gives the wrong advice, and only a run of the binary finds it.
 #
 # Every case runs with a home, a runtime directory, a config root and a
-# settings file of its own, and nothing else of the environment -- no proxy,
-# which the program's HTTP client would send through, and none of the shell's
-# own variables. Nothing here sends a packet beyond loopback: `share` asks a
-# port on 127.0.0.1 that tests/shell/lib/net.py holds for it, and `send` is
-# pointed at a port of 127.0.0.1 that nothing serves. The daemon and discover
-# join a multicast group, so they run in tests/shell/test-loopback.sh, in a
-# network of their own; here only their refusals run, which come before
-# anything is bound.
+# settings file of its own, and nothing else of the environment -- none of
+# the shell's own variables, and no proxy but the ones the proxy case names
+# to show that the program goes past them. Nothing here sends a packet
+# beyond loopback: `share` asks a port on 127.0.0.1 that
+# tests/shell/lib/net.py holds for it, and `send` and `cancel` are pointed at
+# a port of 127.0.0.1 that nothing serves, and at a receiver net.py stands in
+# for there. The daemon and discover join a multicast group, so they run in
+# tests/shell/test-loopback.sh, in a network of their own; here only their
+# refusals run, which come before anything is bound.
 
 set -uo pipefail
 
@@ -304,6 +305,53 @@ rm -f "$LS_RUN/peers.json"
 ST=$(run cancel)
 check "cancel with nothing to cancel: exit 0, said" '0|{"message":"cancelled","ok":true}' "$ST|$(cat "$WORK/out")"
 check "and the state the island reads says cancelled" "cancelled" "$(jq -r .state "$LS_RUN/state.json" 2>/dev/null)"
+
+echo
+echo "send and cancel, with a proxy for the web in the environment"
+# The session JayOS starts the program in may carry a proxy, and the HTTP
+# client's default takes one from any of these six. A peer is on this
+# network, so every request to one goes to it directly: here each variable
+# names a port nothing serves, where a request sent through the proxy would
+# be refused, and the receiver net.py stands in for writes down what reached
+# it.
+# listed <protocol> <fingerprint>: peers.json naming the receiver as desk.
+listed() {
+    printf '{"peers":[{"alias":"desk","fingerprint":"%s","address":"127.0.0.1","port":%s,"protocol":"%s"}],"updated":1}\n' \
+        "$2" "$RECEIVER_PORT" "$1" > "$LS_RUN/peers.json"
+}
+NOTE_BYTES=$(stat -c %s "$WORK/note.txt")
+if hold listen; then
+    DEAD=$HELD_PORT
+    release "$LAST_HELD"
+    if hold peer "$WORK/peer.log"; then
+        RECEIVER=$LAST_HELD
+        RECEIVER_PORT=$HELD_PORT
+        listed http f2
+        EXTRA=()
+        for name in ALL_PROXY all_proxy HTTPS_PROXY https_proxy HTTP_PROXY http_proxy; do
+            EXTRA+=("$name=http://127.0.0.1:$DEAD")
+        done
+        ST=$(run send desk "$WORK/note.txt")
+        check "send with all six naming a dead proxy: sent, exit 0, one envelope" \
+            '0|{"message":"sent 1 file(s) to desk","ok":true}' "$ST|$(cat "$WORK/out")"
+        check "to the receiver itself: the offer, then the file's $NOTE_BYTES bytes" \
+            "/api/localsend/v2/prepare-upload|/api/localsend/v2/upload $NOTE_BYTES" \
+            "$(sed -n 1p "$WORK/peer.log" 2>/dev/null | cut -d' ' -f1)|$(sed -n 2p "$WORK/peer.log" 2>/dev/null)"
+        printf '{"id":"s2","peer":{"alias":"desk","fingerprint":"f2","address":"127.0.0.1","port":%s,"protocol":"http"},"direction":"send"}\n' \
+            "$RECEIVER_PORT" > "$LS_RUN/session"
+        ST=$(run cancel)
+        check "and cancel, the same: said, and heard by the receiver" '0|true|/api/localsend/v2/cancel' \
+            "$ST|$(jq -r .ok "$WORK/out")|$(sed -n 3p "$WORK/peer.log" 2>/dev/null | cut -d' ' -f1)"
+        EXTRA=()
+        release "$RECEIVER"
+    else
+        skip "send and cancel past a proxy not exercised: python could not start the receiver"
+    fi
+else
+    skip "send and cancel past a proxy not exercised: no port could be held to find a free one"
+fi
+rm -f "$LS_RUN/peers.json" "$LS_RUN/session"
+
 
 echo
 echo "port-free, which localsend-setup.sh branches on"

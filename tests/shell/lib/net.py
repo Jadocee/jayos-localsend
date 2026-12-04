@@ -1,4 +1,5 @@
-"""Loopback laid out for multicast, and ports held, for tests/shell's suites.
+"""Loopback laid out for multicast, ports held, and stand-in peers, for
+tests/shell's suites.
 
     python3 -I net.py loopback       in a network namespace of the suite's own:
                                      lo up and multicast, 192.0.2.1/24 beside
@@ -8,6 +9,11 @@
     python3 -I net.py hold PORT      bind TCP PORT of 0.0.0.0 without
                                      listening, print it, and hold it until
                                      killed
+    python3 -I net.py peer LOG       a receiver on a free TCP port of
+                                     127.0.0.1, its port printed, answering
+                                     the requests `send` and `cancel` make
+                                     until killed, each one's path and the
+                                     bytes of its body a line of LOG
 
 Exit 0 when done, 1 when the kernel refused, with its reason on stderr.
 
@@ -28,10 +34,19 @@ here comes from an address, as one from a host on a LAN does.
 WHY A PORT HELD WITHOUT LISTENING. Bound, the port is not free to bind, so a
 daemon takes another; not listening, a connection to it is refused at once,
 which is what a peer at an address that serves nothing answers.
+
+WHY A RECEIVER THAT ANSWERS SO LITTLE. It stands in for a device the program
+sends to, and what a suite asks of it is that a request reached it: so it
+grants every file offered, takes every upload, and writes down what came,
+with none of the checks a real receiver makes. The standard library's HTTP
+server is enough for that, and HTTP/1.0, its default, closes each connection
+after its answer.
 """
 
 import ctypes
 import fcntl
+import http.server
+import json
 import signal
 import socket
 import struct
@@ -99,6 +114,38 @@ def held(listening, port):
         signal.pause()
 
 
+def peer(log):
+    class Receiver(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            path = self.path.partition("?")[0]
+            with open(log, "a", encoding="utf-8") as out:
+                out.write(f"{path} {len(body)}\n")
+            if path.endswith("/prepare-upload"):
+                offered = json.loads(body or b"{}").get("files") or {}
+                self.answer({"sessionId": "stand-in", "files": {f: "token-" + f for f in offered}})
+            elif path.endswith(("/upload", "/cancel", "/register")):
+                self.answer({})
+            else:
+                self.answer({}, 404)
+
+        def answer(self, reply, status=200):
+            data = json.dumps(reply).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Receiver)
+    print(server.server_address[1], flush=True)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    server.serve_forever()
+
+
 def main(argv):
     try:
         if argv[1:] == ["loopback"]:
@@ -107,8 +154,10 @@ def main(argv):
             held(True, 0)
         elif len(argv) == 3 and argv[1] == "hold" and argv[2].isdigit():
             held(False, int(argv[2]))
+        elif len(argv) == 3 and argv[1] == "peer":
+            peer(argv[2])
         else:
-            print("usage: net.py loopback | listen | hold PORT", file=sys.stderr)
+            print("usage: net.py loopback | listen | hold PORT | peer LOG", file=sys.stderr)
             return 2
     except OSError as error:
         print(f"net.py: {error}", file=sys.stderr)
