@@ -1,0 +1,96 @@
+# A jayos-localsend release's page, for a signed tag pushed with
+# tools/release.sh. The workflow holds no key and makes no tag: it checks the
+# tag it is handed -- signed by a key main's .github/allowed_signers lists, on
+# main, VERSION its version -- runs the package's check at the tag, and
+# publishes the release with its notes. docs/RELEASES.md is the account.
+#
+# Not run here: nothing in this repository has run on GitHub's runners.
+# tools/publish-release.sh, which every step calls, is run by
+# tests/shell/test-release.sh against scratch repositories and keys.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      # Every branch, so origin/main is there to check the tag against; the
+      # same pinned checkout JayOS's workflows use, at actions/checkout's
+      # newest release tag, v7.0.1, by the commit that tag names.
+      - name: Check out the tag, with every branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The tag is signed by a listed key, on main, and VERSION's
+        env:
+          TAG: ${{ github.ref_name }}
+        run: tools/publish-release.sh verify "$TAG"
+
+      # mold, the linker the recipe builds with and the cargo config here
+      # names, so that the check links as a build does. Without it the
+      # check links with Rust's own linker and lists that link as not
+      # exercised. From Ubuntu's archive, which signs it, rather than
+      # through a third party's action.
+      - name: mold, the linker the recipe builds with
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
+
+      # ShellCheck 0.11.0, which the check holds every script to with
+      # --extended-analysis=false. Not Ubuntu's: its 24.04 archive carries
+      # 0.9.0, which refuses that option -- 0.10 is the first to take it --
+      # and the check counts a ShellCheck that refuses it as one that could
+      # not check. The project's own release instead, refused unless its
+      # tarball has the sha256 read from it when this step was written.
+      - name: ShellCheck, the version the check runs with
+        env:
+          SHELLCHECK_URL: https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+          SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/shellcheck.tar.xz" "$SHELLCHECK_URL"
+          echo "$SHELLCHECK_SHA256  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/shellcheck-v0.11.0" >> "$GITHUB_PATH"
+
+      # The loopback suite runs its daemons in a user and network namespace
+      # of their own, which Ubuntu's AppArmor denies a program it does not
+      # confine wherever kernel.apparmor_restrict_unprivileged_userns is set;
+      # denied, the suite is one counted skip and the check still passes.
+      # Lifted for this runner alone, and only where the setting exists.
+      - name: User namespaces, for the daemons' network of their own
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: The package's check, at the tag
+        run: tools/check.sh
+
+      - name: The notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: tools/publish-release.sh notes "$TAG" >"$RUNNER_TEMP/notes.md"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: tools/publish-release.sh publish "$TAG" "$RUNNER_TEMP/notes.md"
