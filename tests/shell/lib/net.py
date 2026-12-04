@@ -1,0 +1,120 @@
+"""Loopback laid out for multicast, and ports held, for tests/shell's suites.
+
+    python3 -I net.py loopback       in a network namespace of the suite's own:
+                                     lo up and multicast, 192.0.2.1/24 beside
+                                     127.0.0.1, and 224.0.0.0/4 routed by lo
+    python3 -I net.py listen         listen on a free TCP port of 0.0.0.0,
+                                     print it, and hold it until killed
+    python3 -I net.py hold PORT      bind TCP PORT of 0.0.0.0 without
+                                     listening, print it, and hold it until
+                                     killed
+
+Exit 0 when done, 1 when the kernel refused, with its reason on stderr.
+
+WHY NOT `ip`. The suites run where makepkg's check runs, and iproute2 is
+one more package that may not be there; what the layout needs is three
+ioctls, which the standard library reaches through fcntl and ctypes.
+
+WHY EACH PIECE OF THE LAYOUT. A new network namespace holds a loopback that
+is down, and no route to anything. The daemon joins 224.0.0.167 naming no
+interface, and announces to it naming none, so the kernel looks the group up
+in the routing table for both: 224.0.0.0/4 through lo is that route, and lo
+is marked multicast to carry it. 127.0.0.1 is of host scope, which the kernel
+will not take as the source of a datagram sent by such a route, so a
+datagram's sender read as 0.0.0.0; 192.0.2.1, a documentation address (RFC
+5737) of global scope on lo, is what it takes instead, so every announcement
+here comes from an address, as one from a host on a LAN does.
+
+WHY A PORT HELD WITHOUT LISTENING. Bound, the port is not free to bind, so a
+daemon takes another; not listening, a connection to it is refused at once,
+which is what a peer at an address that serves nothing answers.
+"""
+
+import ctypes
+import fcntl
+import signal
+import socket
+import struct
+import sys
+
+SIOCADDRT = 0x890B
+SIOCGIFFLAGS = 0x8913
+SIOCSIFFLAGS = 0x8914
+SIOCSIFADDR = 0x8916
+SIOCSIFNETMASK = 0x891C
+IFF_UP = 0x1
+IFF_MULTICAST = 0x1000
+RTF_UP = 0x1
+
+
+def sockaddr(address):
+    """A struct sockaddr_in, as an ifreq or an rtentry holds one."""
+    return struct.pack("HH4s8s", socket.AF_INET, 0, socket.inet_aton(address), b"\0" * 8)
+
+
+def ifreq(name, payload):
+    """A struct ifreq: the interface's name, then sixteen bytes of union."""
+    return struct.pack("16s16s", name.encode(), payload)
+
+
+def loopback():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    flags = struct.unpack("16sH14s", fcntl.ioctl(s, SIOCGIFFLAGS, ifreq("lo", b"\0" * 16)))[1]
+    fcntl.ioctl(s, SIOCSIFFLAGS, ifreq("lo", struct.pack("H14s", flags | IFF_UP | IFF_MULTICAST, b"\0" * 14)))
+    # A label of lo's own, as `ip addr add ... dev lo label lo:1` makes.
+    fcntl.ioctl(s, SIOCSIFADDR, ifreq("lo:1", sockaddr("192.0.2.1")))
+    fcntl.ioctl(s, SIOCSIFNETMASK, ifreq("lo:1", sockaddr("255.255.255.0")))
+    # struct rtentry, laid out by the platform's own alignment, and padded
+    # at its end to that alignment as the C struct is: the kernel copies the
+    # whole struct, trailing padding and all.
+    device = ctypes.create_string_buffer(b"lo")
+    route = struct.pack(
+        "L16s16s16sHhLPhPLLH0L",
+        0,
+        sockaddr("224.0.0.0"),
+        sockaddr("0.0.0.0"),
+        sockaddr("240.0.0.0"),
+        RTF_UP,
+        0,
+        0,
+        0,
+        0,
+        ctypes.addressof(device),
+        0,
+        0,
+        0,
+    )
+    fcntl.ioctl(s, SIOCADDRT, route)
+
+
+def held(listening, port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("0.0.0.0", port))
+    if listening:
+        s.listen(16)
+    print(s.getsockname()[1], flush=True)
+    # Held until the suite kills it: the socket closes with the process.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    while True:
+        signal.pause()
+
+
+def main(argv):
+    try:
+        if argv[1:] == ["loopback"]:
+            loopback()
+        elif argv[1:] == ["listen"]:
+            held(True, 0)
+        elif len(argv) == 3 and argv[1] == "hold" and argv[2].isdigit():
+            held(False, int(argv[2]))
+        else:
+            print("usage: net.py loopback | listen | hold PORT", file=sys.stderr)
+            return 2
+    except OSError as error:
+        print(f"net.py: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
