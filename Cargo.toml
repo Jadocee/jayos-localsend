@@ -23,11 +23,11 @@ resolver = "3"
 # raised since to its newest release. libc for the sockets the standard
 # library will not make -- the multicast group joined between socket() and
 # bind(), and a port asked for with SO_REUSEADDR -- and for `paths`' runtime
-# directory, logind's /run/user/<euid>; ureq with json and gzip and no
-# default features, so its TLS is rustls over AWS-LC compiled into the
-# program and it links no TLS library -- packaging/steps.sh's check holds the
-# release binary to linking nothing depends= does not install -- and so it
-# asks a peer for what it asked for in JayOS, gzip among it. serde_json
+# directory, logind's /run/user/<euid>; ureq with gzip and no default
+# features, so its TLS is rustls over AWS-LC compiled into the program and it
+# links no TLS library -- packaging/steps.sh's check holds the release binary
+# to linking nothing depends= does not install -- and so it asks a peer for
+# what it asked for in JayOS, gzip among it. serde_json
 # without `preserve_order`, as there: the program writes its ordered objects
 # through a type of its own and leaves the rest to sort, and a feature that
 # kept every map's order would change the order of every state.json it
@@ -38,7 +38,11 @@ resolver = "3"
 # held to the certificate a peer announced; nothing here is checked against
 # the web's certificate authorities, so the roots ureq's `rustls` bundles,
 # webpki-roots, would be a crate built for nothing, and the crypto provider is
-# this program's to choose, as rustls is named below.
+# this program's to choose, as rustls is named below. No `json` either: the
+# program serialises what it sends and reads what a peer answers with
+# serde_json itself, and ureq's json feature names cookie_store weakly, which
+# put it and thirty-four crates more into Cargo.lock -- url, idna and ICU's
+# among them -- to be fetched by every build and compiled by none.
 #
 # UREQ IS PINNED EXACTLY. A peer that announces https is reached through a
 # connector of this program's own, which holds the peer to the certificate it
@@ -74,13 +78,12 @@ resolver = "3"
 # since rustls-webpki names it weakly, `ring?/alloc`, and Cargo writes a crate
 # named that way into the lock though nothing turns it on; so are x509-parser
 # and the crates under it, which rcgen's aws_lc_rs feature names weakly,
-# `x509-parser?/verify-aws`, and cookie_store and its crates, through ureq's
-# json. Each is fetched and never compiled.
+# `x509-parser?/verify-aws`. Each is fetched and never compiled.
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 libc = "0.2.191"
-ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "json", "gzip"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "gzip"] }
 rustls = { version = "0.23.48", default-features = false, features = ["logging", "std", "tls12", "aws_lc_rs"] }
 rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs"] }
 

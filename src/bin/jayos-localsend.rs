@@ -3068,8 +3068,11 @@ fn read_reply<T: serde::de::DeserializeOwned>(
     serde_json::from_str(&text).map_err(|e| PeerError::Reply(e.to_string()))
 }
 
-/// Spec 3.1, and 3.2's probe: this device's info to a peer's register, and
-/// the peer's own in answer.
+/// Spec 3.1, and 3.2's probe: this device's info, `info` serialised, to a
+/// peer's register, and the peer's own in answer.
+///
+/// Serialised by the caller, once: the subnet scan posts the same info to
+/// every address of a /24, and serialised here it was made 254 times.
 ///
 /// To an https peer as to any, with the fingerprint this device announces,
 /// though the certificate it presents has another: LocalSend's server then
@@ -3078,12 +3081,11 @@ fn read_reply<T: serde::de::DeserializeOwned>(
 /// itself, by registering with it in turn, over the http and under the
 /// fingerprint this device announces. Claiming the certificate's would have
 /// it listed twice, once under a fingerprint that changes with every run.
-fn register_with(agent: &ureq::Agent, base: &str, info: &DeviceInfo) -> Result<Value, PeerError> {
-    let body = serde_json::to_vec(info).map_err(|e| PeerError::Request(ureq::Error::Json(e)))?;
+fn register_with(agent: &ureq::Agent, base: &str, info: &[u8]) -> Result<Value, PeerError> {
     let mut response = agent
         .post(format!("{base}/register"))
         .header("Content-Type", "application/json")
-        .send(&body[..])
+        .send(info)
         .map_err(PeerError::Request)?;
     read_reply(&mut response)
 }
@@ -3280,11 +3282,12 @@ fn announcer(address: &str, message: &Value) -> Value {
 /// back to its own members, and `listen` passes over it as it passes over
 /// this device's announcements: it carries this device's fingerprint.
 fn reply(socket: &UdpSocket, announcer: &Value, info: &DeviceInfo) {
+    let Ok(body) = serde_json::to_vec(info) else { return };
     let registered = Target::of(announcer)
         .map_err(|why| why.to_string())
         .and_then(|target| Ok((target.agent(REGISTER_TIMEOUT)?, target)))
         .and_then(|(agent, target)| {
-            register_with(&agent, &target.base, info).map_err(|e| e.to_string())
+            register_with(&agent, &target.base, &body).map_err(|e| e.to_string())
         });
     let Err(why) = registered else { return };
     debug(format_args!("could not register with an announcer, so answering to the group: {why}"));
@@ -3395,8 +3398,9 @@ fn scan_subnet(peers: &Arc<Peers>, info: &DeviceInfo, timeout: Duration) {
 
     // One agent shared by the workers rather than one per probe: the Python
     // opened a connection per host too, but building a client 254 times over
-    // costs more here than the probe does.
+    // costs more here than the probe does. The body is shared the same way.
     let agent = peer_agent(timeout, None);
+    let Ok(body) = serde_json::to_vec(info) else { return };
     let next = AtomicUsize::new(0);
     // The Python joined each probe with `timeout + 1` and carried on, so the
     // scan never held anything up for longer than that. Same bound, expressed
@@ -3412,7 +3416,7 @@ fn scan_subnet(peers: &Arc<Peers>, info: &DeviceInfo, timeout: Duration) {
                 }
                 let host = &targets[index];
                 let base = format!("http://{host}:{DEFAULT_PORT}{API}");
-                if let Ok(result) = register_with(&agent, &base, info) {
+                if let Ok(result) = register_with(&agent, &base, &body) {
                     peers.add(&result, host);
                 }
             });
@@ -6266,6 +6270,11 @@ mod tests {
         let _ = tls.flush();
     }
 
+    /// This device's info, as register_with posts it.
+    fn this_device() -> Vec<u8> {
+        serde_json::to_vec(&device_info(DEFAULT_PORT)).expect("this device's info")
+    }
+
     /// The peer as `send` and `cancel` reach it, listed with `fingerprint`.
     fn reaching(peer: &TlsPeer, fingerprint: &str) -> (Target, ureq::Agent) {
         let target = Target::of(&peer.listed(fingerprint)).expect("a peer that can be reached");
@@ -6278,8 +6287,7 @@ mod tests {
         let peer = tls_peer();
         let (target, agent) = reaching(&peer, &peer.fingerprint);
         assert!(target.base.starts_with("https://127.0.0.1:"), "{}", target.base);
-        let reply =
-            register_with(&agent, &target.base, &device_info(DEFAULT_PORT)).expect("registered");
+        let reply = register_with(&agent, &target.base, &this_device()).expect("registered");
         assert_eq!(reply["fingerprint"], json!(peer.fingerprint), "the answer is the peer's");
 
         let seen = peer.after(1);
@@ -6310,7 +6318,7 @@ mod tests {
         let peer = tls_peer();
         let announced = Pin::of(b"the certificate the peer announced").to_string();
         let (target, agent) = reaching(&peer, &announced);
-        let error = register_with(&agent, &target.base, &device_info(DEFAULT_PORT))
+        let error = register_with(&agent, &target.base, &this_device())
             .expect_err("a certificate that is not the one announced")
             .to_string();
         assert!(error.starts_with("certificate mismatch:"), "said as what it is: {error}");
@@ -6327,7 +6335,7 @@ mod tests {
         let peer = tls_peer();
         let (target, agent) = reaching(&peer, &peer.fingerprint.to_ascii_lowercase());
         assert_eq!(target.pin, Pin::parse(&peer.fingerprint));
-        register_with(&agent, &target.base, &device_info(DEFAULT_PORT)).expect("reached");
+        register_with(&agent, &target.base, &this_device()).expect("reached");
         assert_eq!(peer.after(1).requests.len(), 1);
     }
 
@@ -6399,7 +6407,7 @@ mod tests {
         let other = rcgen::KeyPair::generate().expect("another key");
         let impostor = tls_peer_presenting(genuine.der().clone(), key_der(&other));
         let (target, agent) = reaching(&impostor, &Pin::of(genuine.der()).to_string());
-        let error = register_with(&agent, &target.base, &device_info(DEFAULT_PORT))
+        let error = register_with(&agent, &target.base, &this_device())
             .expect_err("a handshake signed with another key");
         let seen = impostor.after(1);
         assert_eq!((seen.read, seen.requests.len()), (0, 0), "nothing was sent: {error}");
