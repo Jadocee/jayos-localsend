@@ -4,6 +4,15 @@
 # main, VERSION its version -- runs the package's check at the tag, and
 # publishes the release with its notes. docs/RELEASES.md is the account.
 #
+# TWO JOBS, SO THE ONE THAT BUILDS CANNOT WRITE. The check builds the crate
+# and runs the build scripts of every crate it depends on -- aws-lc-sys's
+# among them, which compiles C -- and the tests over what they made; any of
+# that runs with whatever the job's token may do, and a step can read the
+# token out of the runner whether or not it is handed one. So `check` holds
+# a token that can read and nothing more, and `publish`, which may write the
+# release, runs after it and builds nothing: git, ssh-keygen and gh, over
+# the tag verified again.
+#
 # Not run here: nothing in this repository has run on GitHub's runners.
 # tools/publish-release.sh, which every step calls, is run by
 # tests/shell/test-release.sh against scratch repositories and keys.
@@ -25,11 +34,11 @@ defaults:
     shell: bash
 
 jobs:
-  release:
+  check:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
-      contents: write
+      contents: read
     steps:
       # Every branch, so origin/main is there to check the tag against; the
       # same pinned checkout JayOS's workflows use, at actions/checkout's
@@ -53,21 +62,22 @@ jobs:
       - name: mold, the linker the recipe builds with
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
 
-      # ShellCheck 0.11.0, which the check holds every script to with
-      # --extended-analysis=false. Not Ubuntu's: its 24.04 archive carries
-      # 0.9.0, which refuses that option -- 0.10 is the first to take it --
-      # and the check counts a ShellCheck that refuses it as one that could
-      # not check. The project's own release instead, refused unless its
-      # tarball has the sha256 read from it when this step was written.
+      # ShellCheck 0.12.0, the project's newest release, which the check
+      # holds every script to with --extended-analysis=false. Not Ubuntu's:
+      # its 24.04 archive carries 0.9.0, which refuses that option -- 0.10 is
+      # the first to take it -- and the check counts a ShellCheck that
+      # refuses it as one that could not check. The project's own release
+      # instead, refused unless its tarball has the sha256 taken from that
+      # release's tarball when this step was written.
       - name: ShellCheck, the version the check runs with
         env:
-          SHELLCHECK_URL: https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
-          SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+          SHELLCHECK_URL: https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz
+          SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/shellcheck.tar.xz" "$SHELLCHECK_URL"
           echo "$SHELLCHECK_SHA256  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
           tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/shellcheck-v0.11.0" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/shellcheck-v0.12.0" >> "$GITHUB_PATH"
 
       # The loopback suite runs its daemons in a user and network namespace
       # of their own, which Ubuntu's AppArmor denies a program it does not
@@ -82,6 +92,26 @@ jobs:
 
       - name: The package's check, at the tag
         run: tools/check.sh
+
+  publish:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the tag, with every branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Again, in the job that can write: what it publishes is the tag it
+      # verified itself, not one a job that could only read vouched for.
+      - name: The tag is signed by a listed key, on main, and VERSION's
+        env:
+          TAG: ${{ github.ref_name }}
+        run: tools/publish-release.sh verify "$TAG"
 
       - name: The notes
         env:

@@ -99,17 +99,30 @@ check "the workflow runs on a v* tag alone" "1" "$(grep -cE '^[[:space:]]+tags: 
 # Comments left out, here and below, so that a comment naming a command
 # cannot stand in for the step that runs it.
 WF_CODE=$(grep -vE '^[[:space:]]*#' "$WF")
-check "and verifies it, runs the check, writes the notes and publishes, in that order" \
-    "verify|tools/check.sh|notes|publish" \
-    "$(grep -oE 'publish-release\.sh (verify|notes|publish)|tools/check\.sh' <<<"$WF_CODE" | sed 's/^publish-release\.sh //' | paste -sd'|' -)"
-check "and installs mold, the linker the recipe builds with, and ShellCheck, before the check" \
+# One job's lines, from its name under `jobs:` to the next name at its depth.
+job() { awk -v name="$1:" '/^  [A-Za-z_-]+:$/ { on = ($1 == name) } on' <<<"$WF_CODE"; }
+CHECK_JOB=$(job check)
+PUBLISH_JOB=$(job publish)
+steps_of() { # the verbs of tools/publish-release.sh and the check, as a job runs them
+    grep -oE 'publish-release\.sh (verify|notes|publish)|tools/check\.sh' <<<"$1" | sed 's/^publish-release\.sh //' | paste -sd'|' -
+}
+check "two jobs: check verifies the tag and runs the check" "verify|tools/check.sh" "$(steps_of "$CHECK_JOB")"
+check "and publish, once check has passed, verifies it again, writes the notes and publishes" \
+    "check|verify|notes|publish" \
+    "$(sed -n 's/^    needs: \([a-z]*\)$/\1/p' <<<"$PUBLISH_JOB")|$(steps_of "$PUBLISH_JOB")"
+check "the job that builds can only read, and only the one that builds nothing can write" \
+    "read|read||write|1" \
+    "$(sed -n 's/^  contents: \([a-z]*\)$/\1/p' <<<"$WF_CODE")|$(sed -n 's/^      contents: \([a-z]*\)$/\1/p' <<<"$CHECK_JOB")|$(grep -cE 'cargo|check\.sh|apt-get|curl' <<<"$PUBLISH_JOB" | sed 's/^0$//')|$(sed -n 's/^      contents: \([a-z]*\)$/\1/p' <<<"$PUBLISH_JOB")|$(grep -cE 'contents: write' <<<"$WF_CODE")"
+check "and only publish is handed the token" "1|0" \
+    "$(grep -cF 'GH_TOKEN: ${{ github.token }}' <<<"$PUBLISH_JOB")|$(grep -cE 'github\.token|GH_TOKEN|GITHUB_TOKEN' <<<"$CHECK_JOB")"
+check "check installs mold, the linker the recipe builds with, and ShellCheck, before the check" \
     "mold|shellcheck|tools/check.sh" \
-    "$(grep -oE 'apt-get install -y --no-install-recommends mold$|>> "\$GITHUB_PATH"$|tools/check\.sh$' <<<"$WF_CODE" \
+    "$(grep -oE 'apt-get install -y --no-install-recommends mold$|>> "\$GITHUB_PATH"$|tools/check\.sh$' <<<"$CHECK_JOB" \
         | sed 's/.* mold$/mold/; s/.*GITHUB_PATH"$/shellcheck/' | paste -sd'|' -)"
-check "ShellCheck 0.11.0, from the project's release, held to its tarball's sha256" "1|1|1" \
-    "$(grep -cE '^[[:space:]]+SHELLCHECK_URL: https://github\.com/koalaman/shellcheck/releases/download/v0\.11\.0/shellcheck-v0\.11\.0\.linux\.x86_64\.tar\.xz$' <<<"$WF_CODE")|$(grep -cE '^[[:space:]]+SHELLCHECK_SHA256: [0-9a-f]{64}$' <<<"$WF_CODE")|$(grep -cF 'echo "$SHELLCHECK_SHA256  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -' <<<"$WF_CODE")"
-check "with the checkout pinned by commit, and every branch fetched" "1|1" \
-    "$(grep -cE 'uses: actions/checkout@[0-9a-f]{40} ' "$WF")|$(grep -cE '^[[:space:]]+fetch-depth: 0$' "$WF")"
+check "ShellCheck 0.12.0, from the project's release, held to its tarball's sha256" "1|1|1|1" \
+    "$(grep -cE '^[[:space:]]+SHELLCHECK_URL: https://github\.com/koalaman/shellcheck/releases/download/v0\.12\.0/shellcheck-v0\.12\.0\.linux\.x86_64\.tar\.xz$' <<<"$WF_CODE")|$(grep -cE '^[[:space:]]+SHELLCHECK_SHA256: [0-9a-f]{64}$' <<<"$WF_CODE")|$(grep -cF 'echo "$SHELLCHECK_SHA256  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -' <<<"$WF_CODE")|$(grep -cF 'echo "$RUNNER_TEMP/shellcheck-v0.12.0" >> "$GITHUB_PATH"' <<<"$WF_CODE")"
+check "every action pinned by commit, and each checkout fetching every branch" "2|2|2" \
+    "$(grep -cE 'uses: ' <<<"$WF_CODE")|$(grep -cE 'uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40} ' "$WF")|$(grep -cE '^[[:space:]]+fetch-depth: 0$' <<<"$WF_CODE")"
 check "and no secret but the job's own token" "" \
     "$(grep -oE 'secrets\.[A-Za-z_]+' "$WF" | grep -v '^secrets\.GITHUB_TOKEN$' || true)"
 

@@ -70,7 +70,7 @@ echo "steps.sh package, against contract/files.txt"
 # target/.
 TREE="$WORK/tree"
 mkdir -p "$TREE/target/release"
-cp -r "$ROOT/packaging" "$ROOT/contract" "$TREE/"
+cp -R "$ROOT/packaging" "$ROOT/contract" "$TREE/"
 cp "$ROOT/LICENSE" "$ROOT/Cargo.toml" "$ROOT/VERSION" "$TREE/"
 printf '#!/bin/sh\nexit 0\n' > "$TREE/target/release/jayos-localsend"
 chmod 755 "$TREE/target/release/jayos-localsend"
@@ -145,12 +145,15 @@ else
         "$(grep -cxE 'test-(cli|loopback)\.sh' <<<"$(tr ' ' '\n' <<<"$SUITES")")"
 
     # The first program here that links something outside glibc and
-    # gcc-libs, read with the same readelf the gate uses.
+    # gcc-libs, read with the same readelf the gate uses. grep reads to the
+    # end of what sed writes rather than leaving at the first match, -q's
+    # way: under pipefail, sed killed by the pipe it was still writing to
+    # would fail the pipeline over a match.
     LINKS=""
     for c in /usr/bin/curl /usr/bin/python3 /usr/bin/xmllint /usr/bin/ssh; do
         [[ -x "$c" ]] || continue
         if readelf -d "$c" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' \
-            | grep -qvxE 'libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux-x86-64\.so\.2|ld-linux-aarch64\.so\.1'; then
+            | grep -vxE 'libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux-x86-64\.so\.2|ld-linux-aarch64\.so\.1' >/dev/null; then
             LINKS=$c
             break
         fi
@@ -228,7 +231,7 @@ check "prepare, build, check and package call fetch, build, check and package <p
     "fetch|build|check|package $WORK/pkgdir" "$(paste -sd'|' "$WORK/steps.calls")"
 check "every verb it calls is one contract/steps.txt lists" "" \
     "$(cut -d' ' -f1 "$WORK/steps.calls" | while IFS= read -r v; do
-        grep -vE '^#' "$ROOT/contract/steps.txt" | cut -d' ' -f1 | grep -qxF "$v" || echo "$v"; done)"
+        grep -vE '^#' "$ROOT/contract/steps.txt" | cut -d' ' -f1 | grep -xF "$v" >/dev/null || echo "$v"; done)"
 check "depends: the binary's libraries, and nothing else" "glibc gcc-libs" "$(recipe_array depends | paste -sd' ' -)"
 check "makedepends: cargo, git and mold, which steps.sh links with" "cargo git mold" \
     "$(recipe_array makedepends | paste -sd' ' -)"
