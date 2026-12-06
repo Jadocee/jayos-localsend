@@ -339,6 +339,98 @@ fn refused_run_dir() -> Option<ExitCode> {
     own_run_dir(&cfg().run).err().map(emit::failure)
 }
 
+/// A file under the runtime directory, read where it is this account's own:
+/// `None` where it is absent, which is said of nothing, and where it is not
+/// this account's own, which is said once on stderr and taken as absent, as
+/// a file that cannot be parsed is.
+///
+/// Opened with O_NOFOLLOW, so a link at its name is not followed, and with
+/// O_NONBLOCK, so a FIFO at its name does not hold the reader until something
+/// writes to it; then asked, of what was opened, whether it is a regular file
+/// owned by the effective uid. A directory other accounts could write may
+/// hold what one of them planted there -- a share.json naming this account's
+/// files for the daemon to serve, a decision of "accept", a peers.json that
+/// sends to their address, a session that cancels at it -- or a link to a
+/// file of this account's own, which would be read as this program's state.
+/// Writing needed nothing more than it does: every file is written to a
+/// temporary made new and renamed over the name (`store::write_atomic`),
+/// which follows no link and replaces whatever stood there, and taking one
+/// away takes a link, never what it names. settings.json is not read this
+/// way: it is the person's own configuration, outside the directory, and
+/// often a link into a tree of their dotfiles.
+fn read_own(path: impl AsRef<Path>) -> Option<String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = path.as_ref();
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            refused_read(
+                path,
+                "it is a link, and nothing in the runtime directory is read through one",
+            );
+            return None;
+        }
+        Err(e) => {
+            refused_read(path, &e.to_string());
+            return None;
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(e) => {
+            refused_read(path, &e.to_string());
+            return None;
+        }
+    };
+    if !meta.is_file() {
+        refused_read(path, "it is not a regular file");
+        return None;
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        refused_read(path, &format!("it belongs to uid {}, not to this account", meta.uid()));
+        return None;
+    }
+    let mut text = String::new();
+    match (&file).read_to_string(&mut text) {
+        Ok(_) => Some(text),
+        Err(e) => {
+            refused_read(path, &e.to_string());
+            None
+        }
+    }
+}
+
+/// `read_own`, parsed: `None` where it is absent, refused or not the JSON it
+/// should be, the last said on stderr as `store::read_json` says it.
+fn read_own_json<T: serde::de::DeserializeOwned>(path: impl AsRef<Path>) -> Option<T> {
+    let path = path.as_ref();
+    let text = read_own(path)?;
+    match serde_json::from_str(&text) {
+        Ok(value) => Some(value),
+        Err(e) => {
+            eprintln!("warning: ignoring unreadable {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// A file `read_own` passed over, said on stderr once for each name: the
+/// daemon reads share.json at every request and every announcement, and one
+/// line each time would fill the shell's log with the same line.
+fn refused_read(path: &Path, why: &str) {
+    static SAID: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    if lock(SAID.get_or_init(Mutex::default)).insert(path.to_path_buf()) {
+        eprintln!("warning: ignoring {}: {why}", path.display());
+    }
+}
+
 fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
@@ -2535,7 +2627,7 @@ struct Share {
 impl Share {
     /// The share recorded at `path`, while it lasts.
     fn load(path: &Path, now: i64) -> Option<Share> {
-        let share: Share = store::read_json(path)?;
+        let share: Share = read_own_json(path)?;
         (share.expires > now && !share.files.is_empty()).then_some(share)
     }
 
@@ -2892,7 +2984,7 @@ fn write_page(writer: &mut TcpStream, code: u16, body: &str, outcome: Outcome) -
 fn wait_for_decision(timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Ok(text) = fs::read_to_string(cfg().decision_file()) {
+        if let Some(text) = read_own(cfg().decision_file()) {
             let value = text.trim().to_string();
             if !value.is_empty() {
                 let _ = fs::remove_file(cfg().decision_file());
@@ -4009,8 +4101,7 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
         return refused;
     }
 
-    let stored: Value =
-        store::read_json(cfg().peers_file()).unwrap_or_else(|| json!({"peers": []}));
+    let stored: Value = read_own_json(cfg().peers_file()).unwrap_or_else(|| json!({"peers": []}));
     let peer = stored
         .get("peers")
         .and_then(Value::as_array)
@@ -4292,7 +4383,7 @@ fn cmd_cancel() -> ExitCode {
     if let Some(refused) = refused_run_dir() {
         return refused;
     }
-    let session: Value = store::read_json(cfg().session_file()).unwrap_or_else(|| json!({}));
+    let session: Value = read_own_json(cfg().session_file()).unwrap_or_else(|| json!({}));
     let id = session.get("id").and_then(Value::as_str).unwrap_or("");
     let peer = session.get("peer");
 
@@ -4329,10 +4420,9 @@ fn cmd_status() -> ExitCode {
     if let Some(refused) = refused_run_dir() {
         return refused;
     }
-    let state: Value = store::read_json(cfg().state_file()).unwrap_or_else(|| json!({}));
-    let stored: Value =
-        store::read_json(cfg().peers_file()).unwrap_or_else(|| json!({"peers": []}));
-    let port: Value = store::read_json(cfg().port_file()).unwrap_or_else(|| json!({"port": null}));
+    let state: Value = read_own_json(cfg().state_file()).unwrap_or_else(|| json!({}));
+    let stored: Value = read_own_json(cfg().peers_file()).unwrap_or_else(|| json!({"peers": []}));
+    let port: Value = read_own_json(cfg().port_file()).unwrap_or_else(|| json!({"port": null}));
 
     let port = port.get("port").cloned().unwrap_or(Value::Null);
     let share = Share::load(&cfg().share_file(), now_secs())
@@ -4380,7 +4470,7 @@ fn cmd_share(program: &str, argv: &[String]) -> ExitCode {
     // The daemon serves the share, so one that is not running would leave an
     // address that answers nothing. The port file can outlive the daemon, so
     // the port is asked as well as read.
-    let port = store::read_json::<Value>(cfg().port_file())
+    let port = read_own_json::<Value>(cfg().port_file())
         .and_then(|v| v.get("port").and_then(Value::as_u64))
         .and_then(|p| u16::try_from(p).ok());
     let answering = port.is_some_and(|p| {
@@ -6608,6 +6698,62 @@ mod tests {
             assert!(refused.contains(&format!("belongs to uid {other}")), "{refused}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_runtime_file_is_read_only_where_it_is_this_accounts_own() {
+        let dir = scratch("read-own");
+        let file = |name: &str, text: &str| {
+            let path = dir.join(name);
+            fs::write(&path, text).expect("a file");
+            path
+        };
+
+        // Its own, as this program and the island write them, and nothing
+        // for nothing there.
+        let state = file("state.json", r#"{"state":"sent"}"#);
+        assert_eq!(read_own(&state).as_deref(), Some(r#"{"state":"sent"}"#));
+        assert_eq!(read_own_json::<Value>(&state), Some(json!({"state": "sent"})));
+        assert_eq!(read_own(dir.join("absent")), None);
+
+        // A link at the name is not followed, though what it leads to is this
+        // account's own: a decision of "accept", and a share that names files.
+        let accept = file("accept", "accept");
+        std::os::unix::fs::symlink(&accept, dir.join("decision")).expect("a link");
+        assert_eq!(read_own(dir.join("decision")), None, "a decision through a link");
+        let shared = scratch("read-own-share");
+        share_of(&shared, &[("a.txt", b"a")], "", now_secs() + 60);
+        assert!(Share::load(&shared.join("share.json"), now_secs()).is_some(), "the share itself");
+        std::os::unix::fs::symlink(shared.join("share.json"), dir.join("share.json"))
+            .expect("a link");
+        assert!(Share::load(&dir.join("share.json"), now_secs()).is_none(), "and through a link");
+
+        // A directory, and a FIFO, answered at once rather than waited on.
+        fs::create_dir(dir.join("peers.json")).expect("a directory");
+        assert_eq!(read_own(dir.join("peers.json")), None, "a directory");
+        let fifo = dir.join("port.json");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("a C path");
+        // SAFETY: `name` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "a FIFO");
+        let (tell, heard) = std::sync::mpsc::channel();
+        thread::spawn(move || tell.send(read_own(&fifo)));
+        assert_eq!(
+            heard.recv_timeout(Duration::from_secs(5)).expect("an answer, not a wait"),
+            None
+        );
+
+        // Another account's, though it holds a share: made only where this
+        // test may give one away.
+        let theirs = dir.join("session");
+        fs::copy(shared.join("share.json"), &theirs).expect("a copy");
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let other = unsafe { libc::geteuid() }.wrapping_add(1);
+        if std::os::unix::fs::chown(&theirs, Some(other), None).is_ok() {
+            assert_eq!(read_own(&theirs), None, "another account's");
+            assert!(Share::load(&theirs, now_secs()).is_none(), "and no share from it");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&shared);
     }
 
     #[test]

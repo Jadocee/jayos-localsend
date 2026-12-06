@@ -468,6 +468,70 @@ fi
 EXTRA=()
 
 echo
+echo "the files under it, read only where each is this account's own"
+# A directory others could once write may hold what one of them planted there.
+# Each file is opened through no link at its name and without waiting on a
+# FIFO, and read only where it is a regular file of this account's own;
+# anything else is passed over as though it were not there, and said once on
+# stderr.
+PLANTED="$WORK/planted"
+mkdir "$PLANTED" && chmod 700 "$PLANTED"
+EXTRA=(QS_RUN_LOCALSEND="$PLANTED")
+passed_over() { # passed_over <file> <why>: whether stderr says it was passed over
+    grep -cxF "warning: ignoring $PLANTED/$1: $2" "$WORK/err"
+}
+A_LINK="it is a link, and nothing in the runtime directory is read through one"
+
+printf '{"state":"sent","peer":"elsewhere","total":1,"updated":1}\n' > "$WORK/state-elsewhere.json"
+printf '{"peers":[{"alias":"phone","fingerprint":"f9","address":"127.0.0.1","port":9,"protocol":"http"}],"updated":1}\n' \
+    > "$WORK/peers-elsewhere.json"
+printf '{"port":9}\n' > "$WORK/port-elsewhere.json"
+for name in state peers port; do
+    ln -s "$WORK/$name-elsewhere.json" "$PLANTED/$name.json"
+done
+ST=$(run status)
+check "a state.json, peers.json and port.json that are links are not followed: status has none, says why, succeeds" \
+    "0|{}|[]|null|1|1|1" \
+    "$ST|$(jq -c .state "$WORK/out")|$(jq -c .peers "$WORK/out")|$(jq -c .port "$WORK/out")|$(passed_over state.json "$A_LINK")|$(passed_over peers.json "$A_LINK")|$(passed_over port.json "$A_LINK")"
+rm -f "${PLANTED:?}/state.json" "${PLANTED:?}/port.json"
+
+ST=$(run send phone "$WORK/note.txt")
+check "nor a peers.json: send finds no peer to dial, and says why" "1|no peer matching 'phone'|1" \
+    "$ST|$(jq -r .error "$WORK/out" | cut -c1-24)|$(passed_over peers.json "$A_LINK")"
+rm -f "${PLANTED:?}/peers.json"
+
+printf '{"id":"s9","peer":{"alias":"phone","address":"127.0.0.1","port":9,"protocol":"http"},"direction":"send"}\n' \
+    > "$WORK/session-elsewhere"
+ln -s "$WORK/session-elsewhere" "$PLANTED/session"
+ST=$(run cancel)
+check "nor a session: cancel tells no peer, takes nothing away, and says why" "0|link|1" \
+    "$ST|$([[ -L "$PLANTED/session" ]] && echo link)|$(passed_over session "$A_LINK")"
+rm -f "${PLANTED:?}/session"
+
+mkfifo "$PLANTED/port.json"
+(cd "$WORK" && env -i PATH="$PATH" HOME="$HOME_DIR" XDG_RUNTIME_DIR="$RUN" XDG_CONFIG_HOME="$WORK/config" \
+    QS_RUN_LOCALSEND="$PLANTED" timeout 10 "$BIN" share "$WORK/note.txt" >"$WORK/out" 2>"$WORK/err")
+ST=$?
+check "a port.json that is a FIFO is answered at once, not waited on: share finds no daemon" \
+    "1|LocalSend is not running|1" \
+    "$ST|$(jq -r .error "$WORK/out" | cut -c1-24)|$(passed_over port.json "it is not a regular file")"
+rm -f "${PLANTED:?}/port.json"
+
+printf '{"id":"x","files":{"f":{"id":"f","fileName":"note.txt","size":6}},"paths":{"f":"%s"},"pin":"","expires":%s}\n' \
+    "$WORK/note.txt" "$(( $(date +%s) + 600 ))" > "$PLANTED/share.json"
+ST=$(run status)
+check "a share.json of this account's own is read: status carries its share" "0|[\"note.txt\"]" \
+    "$ST|$(jq -c .share.files "$WORK/out")"
+if chown 65534 "$PLANTED/share.json" 2>/dev/null && [[ "$(stat -c %u "$PLANTED/share.json")" != "$(id -u)" ]]; then
+    ST=$(run status)
+    check "the same, another account's: passed over, said, and no share" "0|null|1" \
+        "$ST|$(jq -c .share "$WORK/out")|$(passed_over share.json "it belongs to uid 65534, not to this account")"
+else
+    skip "a file of another account's under the runtime directory not exercised: this account cannot give one away"
+fi
+EXTRA=()
+
+echo
 echo "port-free, which localsend-setup.sh branches on"
 if hold listen; then
     PORT=$HELD_PORT

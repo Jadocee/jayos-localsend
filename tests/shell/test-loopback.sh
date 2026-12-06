@@ -17,19 +17,19 @@
 # account may write, before either binds anything. Then two daemons on one
 # network, which find each other by multicast and register with each other
 # over HTTP, every socket each holds closed across an exec; `discover`, as a
-# third device, listing both; `send` from one to the other, refused for a
-# PIN, accepted and declined through the decision file as the island writes
-# it, with a checksum, a file three chunks long, a name already taken, and
-# the PIN read from a file; `share`, the page, `prepare-download`, a
-# download and `unshare`, against the daemon serving them, beta's debug log
-# read for what it names, and a share's ids made with /dev/urandom out of
-# reach; curl as a sender, offering sizes that would make the prompt small,
-# uploading one file twice and naming one file twice; an announcement
-# neither daemon can register with, from a stand-in listening on the group's
-# own address, which their answers reach only if they are sent to the group;
-# and a burst of three hundred announcements, over which alpha's threads are
-# counted. What each prints, and each file under $RUN/localsend that JayOS's
-# island and doctor read, is held to contract/.
+# third device, listing both; `send` from one to the other, refused for a PIN,
+# accepted and declined through the decision file as the island writes it,
+# with a checksum, a file three chunks long, a name already taken, the PIN
+# read from a file, and a decision that is a link passed over; `share`, the
+# page, `prepare-download`, a download and `unshare`, against the daemon
+# serving them, beta's debug log read for what it names, and a share's ids
+# made with /dev/urandom out of reach; curl as a sender, offering sizes that
+# would make the prompt small, uploading one file twice and naming one file
+# twice; an announcement neither daemon can register with, from a stand-in
+# listening on the group's own address, which their answers reach only if they
+# are sent to the group; and a burst of three hundred announcements, over
+# which alpha's threads are counted. What each prints, and each file under
+# $RUN/localsend that JayOS's island and doctor read, is held to contract/.
 #
 # A NETWORK OF ITS OWN. The daemon joins 224.0.0.167 and announces the machine
 # there, and discover's subnet scan probes the networks it is on: run on the
@@ -437,6 +437,28 @@ check "declined: the send exits 1, saying so" '1|{"error":"the peer declined the
     "$(cat "$WORK/send.status")|$(cat "$WORK/send.out")"
 check "beta's state says declined, from alpha" "declined|alpha" "$(jq -r '[.state, .peer] | join("|")' "$B/state.json" 2>/dev/null)"
 check "and nothing more is in its inbox" "big.bin|note (1).txt|note (2).txt|note.txt" "$(cd "$INBOX" && ls | paste -sd'|' -)"
+
+# A decision that is a link is no answer of the island's, though it leads to
+# an accept: beta passes over it, says so once, and waits on for the island's
+# own -- here a decline. Followed, it would have taken the transfer at once.
+printf 'accept' > "$WORK/accept-elsewhere"
+rm -f "${B:?}/state.json"
+prefix alpha
+"${PREFIX[@]}" "$BIN" send "$FB" "$WORK/note.txt" --pin 2468 >"$WORK/send.out" 2>"$WORK/send.err" &
+SENDER=$!
+WAITED=""
+if until_true 100 grep -qs '"state": "pending"' "$B/state.json"; then
+    ln -s "$WORK/accept-elsewhere" "$B/decision"
+    sleep 1
+    WAITED=$(jq -r .state "$B/state.json" 2>/dev/null)
+    rm -f "${B:?}/decision"
+    printf 'decline' > "$B/decision"
+fi
+wait "$SENDER"
+ST=$?
+check "a decision that is a link to an accept: passed over, said, and the prompt waits on for the island's" \
+    "pending|1|1" \
+    "$WAITED|$ST|$(grep -cxF "warning: ignoring $B/decision: it is a link, and nothing in the runtime directory is read through one" "$WORK/beta/daemon.err")"
 
 send_to beta "$FA" accept "$WORK/note.txt"
 check "from beta to alpha, which asks no PIN: sent, into alpha's LOCALSEND_DIR" \

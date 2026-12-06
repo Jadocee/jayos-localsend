@@ -127,11 +127,11 @@ replies() { # replies <emit.rs>
 #
 # A file is named by the Cfg method that holds its path, and each use of one
 # is a call of known kind: store::write_json writes it; fs::remove_file
-# removes it; store::read_json, fs::read_to_string and Share::load read it, and
-# so does the daemon's own copy of share.json's path, `share_file:`, which
-# Server::share loads on every request. A use of any other kind is refused
-# rather than guessed at, so a new one has to be taught here before the
-# contract can say what it does.
+# removes it; read_own, read_own_json, store::read_json, fs::read_to_string
+# and Share::load read it, and so does the daemon's own copy of share.json's
+# path, `share_file:`, which Server::share loads on every request. A use of
+# any other kind is refused rather than guessed at, so a new one has to be
+# taught here before the contract can say what it does.
 runtime() { # runtime <file>
     local text whole widget methods uses total classified m name kind
     text=$(code "$1")
@@ -148,10 +148,10 @@ runtime() { # runtime <file>
         | sed -E 's/^fn ([a-z]+_file)\(.*join\("([^"]+)"\).*/\1 \2/')
     [[ -n "$methods" ]] || die "read no runtime files from Cfg in src/bin/jayos-localsend.rs"
     total=$(grep -oE 'cfg\(\)\.[a-z]+_file\(\)' <<<"$whole" | grep -c .)
-    uses=$(grep -oE '(store::write_json|fs::remove_file|store::read_json(::<[A-Za-z]+>)?|fs::read_to_string|Share::load)\( ?&?cfg\(\)\.[a-z]+_file\(\)|share_file: cfg\(\)\.share_file\(\)' <<<"$whole" \
+    uses=$(grep -oE '(store::write_json|fs::remove_file|(store::)?read_(own_)?json(::<[A-Za-z]+>)?|read_own|fs::read_to_string|Share::load)\( ?&?cfg\(\)\.[a-z]+_file\(\)|share_file: cfg\(\)\.share_file\(\)' <<<"$whole" \
         | sed -E 's/^store::write_json.*cfg\(\)\.([a-z_]+)\(\)$/writes \1/;
                   s/^fs::remove_file.*cfg\(\)\.([a-z_]+)\(\)$/removes \1/;
-                  s/^(store::read_json|fs::read_to_string|Share::load|share_file:).*cfg\(\)\.([a-z_]+)\(\)$/reads \2/')
+                  s/^((store::)?read_(own_)?json|read_own|fs::read_to_string|Share::load|share_file:).*cfg\(\)\.([a-z_]+)\(\)$/reads \4/')
     classified=$(grep -c . <<<"$uses")
     (( total == classified )) \
         || die "$((total - classified)) use(s) of a runtime file in src/bin/jayos-localsend.rs are of no kind this knows; teach runtime() what each does"
