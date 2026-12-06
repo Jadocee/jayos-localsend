@@ -1376,7 +1376,7 @@ impl Session {
         for (id, _) in files.iter() {
             tokens.push(id.clone(), Value::String(uuid4()));
         }
-        let total_bytes = files.values().map(|f| as_int(f.get("size"))).sum();
+        let total_bytes = offered_bytes(&files);
 
         Session {
             id: uuid4(),
@@ -1459,6 +1459,23 @@ impl Drop for UploadClaim<'_> {
     fn drop(&mut self) {
         lock(&self.session.progress).uploading.remove(self.file_id);
     }
+}
+
+/// The bytes a peer offers, as the island's prompt shows them and progress is
+/// measured against: each file's `size`, a negative one as none, summed
+/// without overflowing.
+///
+/// Summed as they came, the sizes a peer chose could make the prompt lie. A
+/// negative size took its bytes off another's, so a file offered at i64's
+/// largest size, beside one at that size's negative plus twelve, was shown
+/// as twelve bytes; and two near i64's limit overflowed, which a debug build
+/// panics on and the release build, which does not check, wraps round to
+/// whatever small number is left. The person accepted the bytes shown, and each
+/// upload is held to its own file's size alone (handle_upload), so the
+/// sender could then send as much as the largest size allowed. Saturated,
+/// the total is never less than any file may bring.
+fn offered_bytes(files: &Ordered) -> i64 {
+    files.values().map(|f| as_int(f.get("size")).max(0)).fold(0, i64::saturating_add)
 }
 
 /// How long a granted session may sit with no upload activity before the slot
@@ -1855,7 +1872,7 @@ fn handle_prepare_upload(
     // grows the decision row and shifts the accept and decline buttons out
     // from under the cursor that is about to answer the prompt.
     let first_name = json!(safe_field(first.get("fileName"), "file"));
-    let total: i64 = files.values().map(|f| as_int(f.get("size"))).sum();
+    let total = offered_bytes(&files);
 
     set_state(json!({
         "state": "pending",
@@ -5343,6 +5360,26 @@ mod tests {
         let second = session.tokens.get("two").and_then(Value::as_str).unwrap_or("");
         assert_ne!(first, second, "one token per file, not one per session");
         assert_eq!(first.len(), 36, "a uuid4 in the usual form");
+    }
+
+    #[test]
+    fn the_bytes_offered_are_never_fewer_than_one_file_may_bring() {
+        let offered = |sizes: &[i64]| {
+            let mut files = Ordered::default();
+            for (index, size) in sizes.iter().enumerate() {
+                files.push(format!("f{index}"), json!({"fileName": "f", "size": size}));
+            }
+            offered_bytes(&files)
+        };
+        assert_eq!(offered(&[10, 30]), 40);
+        assert_eq!(offered(&[]), 0);
+        assert_eq!(offered(&[-5]), 0, "a negative size is none");
+        assert_eq!(
+            offered(&[i64::MAX, 12 - i64::MAX]),
+            i64::MAX,
+            "and takes nothing off another's, which shown as twelve bytes could then be sent whole"
+        );
+        assert_eq!(offered(&[i64::MAX, i64::MAX, 3]), i64::MAX, "saturated, never wrapped round");
     }
 
     #[test]

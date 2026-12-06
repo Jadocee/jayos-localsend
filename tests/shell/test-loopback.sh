@@ -398,6 +398,25 @@ check "every state the island was shown is one states.txt lists" "" \
     "$(for f in "$A/state.json" "$B/state.json"; do jq -r .state "$f"; done | grep -vxF -f <(grep -vE '^[[:space:]]*(#|$)' "$CONTRACT/states.txt"))"
 
 echo
+echo "a sender whose sizes would make the prompt small"
+# One file at i64's largest size, and one at its negative plus twelve: summed
+# as they came, the prompt said twelve bytes, and the first file could then
+# be sent as large as its size allowed. Declined once it is read.
+OFFER='{"info":{"alias":"curl","fingerprint":"curl"},"files":{"f1":{"id":"f1","fileName":"huge.bin","size":9223372036854775807},"f2":{"id":"f2","fileName":"less.bin","size":-9223372036854775795}}}'
+rm -f "$A/state.json" "$WORK/pending"
+curl -s --noproxy '*' --max-time 30 -o /dev/null -w '%{http_code}' -X POST \
+    -H 'Content-Type: application/json' --data "$OFFER" \
+    "http://127.0.0.1:$PA/api/localsend/v2/prepare-upload" > "$WORK/offered.status" &
+OFFERING=$!
+if until_true 100 grep -qs '"state": "pending"' "$A/state.json"; then
+    cp "$A/state.json" "$WORK/pending"
+    printf 'decline' > "$A/decision"
+fi
+wait "$OFFERING"
+check "the prompt names the bytes no file may exceed, and the offer is declined" "9223372036854775807|403" \
+    "$(jq -r .bytes "$WORK/pending" 2>/dev/null)|$(cat "$WORK/offered.status")"
+
+echo
 echo "an accepted sender, uploading one file twice"
 # curl as the sender, so a file can be sent again: alpha is offered two files,
 # accepts through its decision file, and is then sent the first one twice.
