@@ -271,10 +271,12 @@ impl Cfg {
     }
 }
 
-/// Whether the runtime directory is this account's own: a directory, not a
-/// link, owned by the effective uid, and writable by no other account. The
-/// reason it may not be used, said, where it is not; `paths::run_dir` has
-/// already made it 0700 where it was missing.
+/// Whether the runtime directory may be used: a directory, not a link, owned
+/// by the effective uid. One that is open to other accounts in any way is
+/// made 0700 first, and the mode it had comes back, for the caller to say;
+/// `None` where it was its owner's alone already. The reason it may not be
+/// used, where it may not; `paths::run_dir` has already made it 0700 where it
+/// was missing.
 ///
 /// WHY EVERY VERB ASKS. What is read there decides what is done: the daemon
 /// serves the files share.json names and takes `decision` as the person's
@@ -286,57 +288,111 @@ impl Cfg {
 /// or swap one this program wrote for its own -- O_EXCL keeps a write from
 /// going through a link, not a file from being replaced after it. So each
 /// verb that reads or writes there asks, before it reads or writes anything
-/// there, binds a port or joins the group, and refuses; `port-free`, which
-/// touches nothing there, does not.
+/// there, binds a port or joins the group; `port-free`, which touches
+/// nothing there, does not.
 ///
-/// Others' writes are the line, not their reads: a write is what plants a
-/// file, and the files themselves are made 0600 (`store::write_atomic`), so
-/// a directory others may list and not change gives them no file to read
-/// and none to plant.
-fn own_run_dir(dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
+/// WHY CLOSED, NOT REFUSED. A directory of this account's own that others
+/// may write was refused, and that stopped LocalSend outright for a person
+/// whose earlier version had made it under a umask of 002 -- though under
+/// $XDG_RUNTIME_DIR, which is 0700, no other account could ever have reached
+/// it. Its owner may close it, so the program does, and says so, as soon as
+/// it is asked. What another account may have planted in it before then is
+/// the other half, and each file is held to its own terms as it is read
+/// (`read_own`). A directory of another account's, a link and anything but
+/// a directory are refused as they were: none is this program's to change.
+///
+/// Asked of the name first, so that a link and anything but a directory are
+/// each said as what they are; then of the directory itself, by
+/// `close_to_others`.
+fn own_run_dir(dir: &Path) -> Result<Option<u32>, String> {
     let shown = dir.display();
-    let refused = "so nothing was read from it or written to it";
     // symlink_metadata: a link at the directory's name is refused, not
     // followed to whatever it points at, which whoever made the link chose.
-    let meta = fs::symlink_metadata(dir).map_err(|e| {
+    let named = fs::symlink_metadata(dir).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
-            format!("the runtime directory {shown} is missing and could not be made, {refused}")
+            format!("the runtime directory {shown} is missing and could not be made, {RUN_REFUSED}")
         } else {
-            format!("the runtime directory {shown} could not be read ({e}), {refused}")
+            format!("the runtime directory {shown} could not be read ({e}), {RUN_REFUSED}")
         }
     })?;
-    if meta.file_type().is_symlink() {
-        return Err(format!("the runtime directory {shown} is a link, not a directory, {refused}"));
+    if named.file_type().is_symlink() {
+        return Err(format!(
+            "the runtime directory {shown} is a link, not a directory, {RUN_REFUSED}"
+        ));
     }
-    if !meta.is_dir() {
-        return Err(format!("the runtime directory {shown} is not a directory, {refused}"));
+    if !named.is_dir() {
+        return Err(format!("the runtime directory {shown} is not a directory, {RUN_REFUSED}"));
     }
+    close_to_others(dir)
+}
+
+/// How a refusal of the runtime directory ends: what it kept from happening.
+const RUN_REFUSED: &str = "so nothing was read from it or written to it";
+
+/// The directory at `dir`, opened with O_DIRECTORY and O_NOFOLLOW, asked
+/// whose it is, and made 0700 through that descriptor where it is this
+/// account's and open to others: the mode it had, or `None` where it was
+/// closed already. The mode lands on the directory that was asked whose it
+/// is, rather than on whatever the name holds by the time a chmod of the name
+/// reached it, and a link at the name by then is refused, not followed.
+fn close_to_others(dir: &Path) -> Result<Option<u32>, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let shown = dir.display();
+    // A link is ENOTDIR with O_DIRECTORY beside O_NOFOLLOW, where O_NOFOLLOW
+    // alone answers ELOOP.
+    let opened = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ENOTDIR | libc::ELOOP) => format!(
+                "the runtime directory {shown} is a link, or not a directory, {RUN_REFUSED}"
+            ),
+            _ => format!("the runtime directory {shown} could not be opened ({e}), {RUN_REFUSED}"),
+        })?;
+    let meta = opened.metadata().map_err(|e| {
+        format!("the runtime directory {shown} could not be read ({e}), {RUN_REFUSED}")
+    })?;
     // SAFETY: geteuid has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
     if meta.uid() != euid {
         return Err(format!(
             "the runtime directory {shown} belongs to uid {}, not to this account (uid {euid}), \
-             {refused}: point QS_RUN_LOCALSEND at a directory of this account's own",
+             {RUN_REFUSED}: point QS_RUN_LOCALSEND at a directory of this account's own",
             meta.uid()
         ));
     }
-    if meta.mode() & 0o022 != 0 {
-        return Err(format!(
-            "the runtime directory {shown} can be written by other accounts (mode {:04o}), \
-             {refused}: `chmod go-w {shown}`, or point QS_RUN_LOCALSEND at a directory of this \
-             account's own",
-            meta.mode() & 0o7777
-        ));
+    let mode = meta.mode() & 0o7777;
+    if mode & 0o077 == 0 {
+        return Ok(None);
     }
-    Ok(())
+    opened.set_permissions(fs::Permissions::from_mode(0o700)).map_err(|e| {
+        format!(
+            "the runtime directory {shown} is open to other accounts (mode {mode:04o}) and could \
+             not be made 0700 ({e}), {RUN_REFUSED}"
+        )
+    })?;
+    Ok(Some(mode))
 }
 
 /// `own_run_dir` over this run's directory, for a verb to begin with: its
 /// refusal, printed, where the directory may not be used, and `None` where
-/// the verb goes on.
+/// the verb goes on, having said on stderr, in one line, that it closed the
+/// directory where it had to.
 fn refused_run_dir() -> Option<ExitCode> {
-    own_run_dir(&cfg().run).err().map(emit::failure)
+    let dir = &cfg().run;
+    match own_run_dir(dir) {
+        Ok(None) => None,
+        Ok(Some(was)) => {
+            eprintln!(
+                "jayos-localsend: the runtime directory {} was open to other accounts (mode \
+                 {was:04o}), so it was made 0700",
+                dir.display()
+            );
+            None
+        }
+        Err(refusal) => Some(emit::failure(refusal)),
+    }
 }
 
 /// A file under the runtime directory, read where it is this account's own:
@@ -6658,7 +6714,7 @@ mod tests {
     }
 
     #[test]
-    fn the_runtime_directory_is_used_only_where_it_is_this_accounts_own() {
+    fn the_runtime_directory_is_this_accounts_own_and_closed_to_others() {
         use std::os::unix::fs::PermissionsExt;
         let dir = scratch("run-dir");
         let made = |name: &str, mode: u32| {
@@ -6667,35 +6723,49 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("its mode");
             path
         };
+        let mode_of = |path: &Path| {
+            fs::symlink_metadata(path).map(|meta| meta.permissions().mode() & 0o7777).ok()
+        };
 
-        // Its own and closed to writes by others, whatever reads it allows.
-        for mode in [0o700, 0o750, 0o755, 0o711] {
-            assert_eq!(own_run_dir(&made(&format!("own-{mode:o}"), mode)), Ok(()), "{mode:o}");
+        // Its owner's alone already: used as it is, and nothing said.
+        let private = made("private", 0o700);
+        assert_eq!(own_run_dir(&private), Ok(None));
+        assert_eq!(mode_of(&private), Some(0o700));
+
+        // Open to others in any way -- writes, reads or a way through, the
+        // sticky bit /tmp has or not -- and its own: made 0700, the mode it
+        // had handed back to be said, and used.
+        for mode in [0o777, 0o770, 0o720, 0o707, 0o702, 0o755, 0o711, 0o1777, 0o3770] {
+            let open = made(&format!("open-{mode:o}"), mode);
+            assert_eq!(own_run_dir(&open), Ok(Some(mode)), "{mode:o}");
+            assert_eq!(mode_of(&open), Some(0o700), "{mode:o} made 0700");
+            assert_eq!(own_run_dir(&open), Ok(None), "and nothing to say the next time");
         }
-        // Writable by its group or by anybody, the sticky bit /tmp has or not.
-        for mode in [0o770, 0o720, 0o707, 0o702, 0o777, 0o1777, 0o3770] {
-            let refused = own_run_dir(&made(&format!("open-{mode:o}"), mode)).unwrap_err();
-            assert!(
-                refused.contains(&format!("can be written by other accounts (mode {mode:04o})")),
-                "{mode:o}: {refused}"
-            );
-        }
-        // A link to a good one, a file, and nothing at all.
-        let good = made("good", 0o700);
+
+        // A link to a directory of its own that is open: refused, and what it
+        // leads to left as it was, not closed through the link.
+        let target = made("target", 0o777);
         let link = dir.join("link");
-        std::os::unix::fs::symlink(&good, &link).expect("a link");
+        std::os::unix::fs::symlink(&target, &link).expect("a link");
         assert!(own_run_dir(&link).unwrap_err().contains("is a link, not a directory"));
+        assert_eq!(mode_of(&target), Some(0o777), "not followed");
+        // And where the name was a directory when it was asked of and is a
+        // link by the time it is opened, which is the descriptor's half alone.
+        assert!(close_to_others(&link).unwrap_err().contains("is a link, or not a directory"));
+        assert_eq!(mode_of(&target), Some(0o777), "nor followed there");
         fs::write(dir.join("file"), b"").expect("a file");
         assert!(own_run_dir(&dir.join("file")).unwrap_err().contains("is not a directory"));
         assert!(own_run_dir(&dir.join("absent")).unwrap_err().contains("is missing"));
 
-        // Another account's: made only where this test may give one away.
-        let theirs = made("theirs", 0o700);
+        // Another account's, however open: refused, and left as it was. Made
+        // only where this test may give one away.
+        let theirs = made("theirs", 0o777);
         // SAFETY: geteuid has no preconditions and cannot fail.
         let other = unsafe { libc::geteuid() }.wrapping_add(1);
         if std::os::unix::fs::chown(&theirs, Some(other), None).is_ok() {
             let refused = own_run_dir(&theirs).unwrap_err();
             assert!(refused.contains(&format!("belongs to uid {other}")), "{refused}");
+            assert_eq!(mode_of(&theirs), Some(0o777), "another account's mode is not this one's");
         }
         let _ = fs::remove_dir_all(&dir);
     }

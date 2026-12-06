@@ -13,23 +13,24 @@
 # A daemon alone, started bare as JayOS's island starts it: the port it takes
 # and says, `port-free` and `pgrep -f "jayos-localsend daemon"` as
 # localsend-setup.sh and the doctor ask after it, `status`, and the device it
-# says it is; and a daemon and `discover` refusing a runtime directory any
-# account may write, before either binds anything. Then two daemons on one
-# network, which find each other by multicast and register with each other
-# over HTTP, every socket each holds closed across an exec; `discover`, as a
-# third device, listing both; `send` from one to the other, refused for a PIN,
-# accepted and declined through the decision file as the island writes it,
-# with a checksum, a file three chunks long, a name already taken, the PIN
-# read from a file, and a decision that is a link passed over; `share`, the
-# page, `prepare-download`, a download and `unshare`, against the daemon
-# serving them, beta's debug log read for what it names, and a share's ids
-# made with /dev/urandom out of reach; curl as a sender, offering sizes that
-# would make the prompt small, uploading one file twice and naming one file
-# twice; an announcement neither daemon can register with, from a stand-in
-# listening on the group's own address, which their answers reach only if they
-# are sent to the group; and a burst of three hundred announcements, over
-# which alpha's threads are counted. What each prints, and each file under
-# $RUN/localsend that JayOS's island and doctor read, is held to contract/.
+# says it is; and a daemon and `discover` closing a runtime directory of their
+# own that others may write, and refusing a link, before either binds
+# anything. Then two daemons on one network, which find each other by
+# multicast and register with each other over HTTP, every socket each holds
+# closed across an exec; `discover`, as a third device, listing both; `send`
+# from one to the other, refused for a PIN, accepted and declined through the
+# decision file as the island writes it, with a checksum, a file three chunks
+# long, a name already taken, the PIN read from a file, and a decision that is
+# a link passed over; `share`, the page, `prepare-download`, a download and
+# `unshare`, against the daemon serving them, beta's debug log read for what
+# it names, and a share's ids made with /dev/urandom out of reach; curl as a
+# sender, offering sizes that would make the prompt small, uploading one file
+# twice and naming one file twice; an announcement neither daemon can register
+# with, from a stand-in listening on the group's own address, which their
+# answers reach only if they are sent to the group; and a burst of three
+# hundred announcements, over which alpha's threads are counted. What each
+# prints, and each file under $RUN/localsend that JayOS's island and doctor
+# read, is held to contract/.
 #
 # A NETWORK OF ITS OWN. The daemon joins 224.0.0.167 and announces the machine
 # there, and discover's subnet scan probes the networks it is on: run on the
@@ -273,21 +274,46 @@ else
 fi
 
 echo
-echo "a daemon and discover, with a runtime directory anybody may write"
-# QS_RUN_LOCALSEND naming a directory another account could plant share.json
-# or decision in: each refuses before it binds or joins anything. Under a
-# timeout, so that one which did not refuse ends rather than holds the suite.
-SHARED="$WORK/shared"
-mkdir "$SHARED" && chmod 777 "$SHARED"
+echo "a daemon and discover, over a runtime directory open to others, and over a link"
+# QS_RUN_LOCALSEND naming a directory of this account's own that others may
+# write, as an earlier version made it under a umask of 002: each makes it
+# 0700, says so once on stderr, and goes on. Naming a link, each refuses
+# before it binds or joins anything. Under a timeout, so that one which did
+# not refuse ends rather than holds the suite.
+OPEN_RUN="$WORK/open-run"
+mkdir "$OPEN_RUN" && chmod 777 "$OPEN_RUN"
+closed_line() { printf 'jayos-localsend: the runtime directory %s was open to other accounts (mode %s), so it was made 0700' "$OPEN_RUN" "$1"; }
+prefix solo
+"${PREFIX[@]}" QS_RUN_LOCALSEND="$OPEN_RUN" "$BIN" daemon --no-scan >"$WORK/open.out" 2>"$WORK/open.err" &
+DAEMONS+=("$!")
+OPEN_DAEMON=$!
+if until_true 50 test -s "$OPEN_RUN/port.json"; then
+    check "a daemon over its own directory at 777: made 0700, said once, and listening, its port written there" \
+        "700|1|$DEFAULT" \
+        "$(stat -c %a "$OPEN_RUN")|$(grep -cxF "$(closed_line 0777)" "$WORK/open.err")|$(jq -r .port "$OPEN_RUN/port.json")"
+else
+    bad "a daemon over its own directory at 777 wrote no port.json: $(head -c 300 "$WORK/open.err")"
+fi
+kill "$OPEN_DAEMON" 2>/dev/null
+wait "$OPEN_DAEMON" 2>/dev/null
+chmod 770 "$OPEN_RUN"
+prefix solo
+timeout 10 "${PREFIX[@]}" QS_RUN_LOCALSEND="$OPEN_RUN" "$BIN" discover --no-scan --timeout 1 >"$WORK/out" 2>"$WORK/err"
+ST=$?
+check "discover over it at 770: made 0700, said once, and a list printed" "0|700|1|array" \
+    "$ST|$(stat -c %a "$OPEN_RUN")|$(grep -cxF "$(closed_line 0770)" "$WORK/err")|$(jq -r type "$WORK/out" 2>/dev/null)"
+
+chmod 777 "$OPEN_RUN"
+ln -s "$OPEN_RUN" "$WORK/linked-run"
 for verb in daemon discover; do
     prefix solo
-    timeout 10 "${PREFIX[@]}" QS_RUN_LOCALSEND="$SHARED" "$BIN" "$verb" --no-scan >"$WORK/out" 2>"$WORK/err"
+    timeout 10 "${PREFIX[@]}" QS_RUN_LOCALSEND="$WORK/linked-run" "$BIN" "$verb" --no-scan >"$WORK/out" 2>"$WORK/err"
     ST=$?
-    check "$verb: exit 1 at once, one envelope, saying the directory can be written by other accounts" "1|1|1" \
-        "$ST|$(docs "$WORK/out")|$(jq -r .error "$WORK/out" | grep -c "^the runtime directory $SHARED can be written by other accounts (mode 0777)")"
+    check "$verb over a link: exit 1 at once, one envelope, saying so, and what it leads to left open" "1|1|1|777" \
+        "$ST|$(docs "$WORK/out")|$(jq -r .error "$WORK/out" | grep -c "^the runtime directory $WORK/linked-run is a link, not a directory")|$(stat -c %a "$OPEN_RUN")"
 done
 ST=$(run_as solo port-free "$DEFAULT")
-check "having bound nothing and written nothing there" "0|" "$ST|$(ls -A "$SHARED")"
+check "having bound nothing" "0" "$ST"
 
 echo
 echo "two daemons on one network, each finding the other"

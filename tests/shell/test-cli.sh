@@ -422,46 +422,63 @@ rm -f "$LS_RUN/peers.json"
 echo
 echo "the runtime directory, used only where it is this account's own"
 # Every verb that reads or writes there asks first, since QS_RUN_LOCALSEND can
-# name any directory, and in one another account may write, that account
-# could plant the share.json the daemon serves, the decision it takes as the
-# person's answer, the peers send dials or the session cancel tells. Only the
-# verbs that touch no network run here; the daemon and discover refuse in
-# tests/shell/test-loopback.sh, in a network of their own.
+# name any directory: one of another account's, or a link, is refused, and
+# one of this account's own that others may reach -- as an earlier version
+# made it under a umask of 002 -- is made 0700, said once on stderr, and
+# used. Only the verbs that touch no network run here; the daemon and
+# discover run in tests/shell/test-loopback.sh, in a network of their own.
 FRESH="$WORK/fresh/localsend"
 EXTRA=(QS_RUN_LOCALSEND="$FRESH")
 ST=$(run status)
 check "one that is missing is made, 0700, as is the parent made with it, and status succeeds" "0|700|700" \
     "$ST|$(stat -c %a "$FRESH" 2>/dev/null)|$(stat -c %a "$WORK/fresh" 2>/dev/null)"
-mkdir "$WORK/listed" && chmod 755 "$WORK/listed"
-EXTRA=(QS_RUN_LOCALSEND="$WORK/listed")
-ST=$(run status)
-check "one others may read and not write is used" "0" "$ST"
 
-SHARED="$WORK/shared"
-mkdir "$SHARED" && chmod 777 "$SHARED"
-EXTRA=(QS_RUN_LOCALSEND="$SHARED")
-for args in "status" "cancel" "unshare" "share $WORK/note.txt" "send phone $WORK/note.txt"; do
+OPEN="$WORK/open"
+mkdir "$OPEN"
+EXTRA=(QS_RUN_LOCALSEND="$OPEN")
+# <mode>|<verb>|<its status>|<the start of its answer, which no refusal is>
+while IFS='|' read -r mode args status answer; do
+    chmod "$mode" "$OPEN"
     read -ra argv <<<"$args"
     ST=$(run "${argv[@]}")
-    check "${args%% *}, with a runtime directory anybody may write: exit 1, one envelope, saying so" "1|1|1" \
-        "$ST|$(docs)|$(jq -r .error "$WORK/out" | grep -c "^the runtime directory $SHARED can be written by other accounts (mode 0777), so nothing was read from it or written to it: \`chmod go-w $SHARED\`")"
-done
-check "and nothing was written there by any of them" "" "$(ls -A "$SHARED")"
-chmod 770 "$SHARED"
+    check "${args%% *} over a runtime directory of its own at $mode: made 0700, said once, and it goes on" \
+        "$status|700|1|$answer" \
+        "$ST|$(stat -c %a "$OPEN")|$(grep -cxF "jayos-localsend: the runtime directory $OPEN was open to other accounts (mode 0$mode), so it was made 0700" "$WORK/err")|$(jq -r '.message // .error // (.peers | length)' "$WORK/out" | cut -c1-24)"
+done <<CASES
+777|status|0|0
+770|cancel|0|cancelled
+755|unshare|0|nothing was shared
+777|share $WORK/note.txt|1|LocalSend is not running
+777|send phone $WORK/note.txt|1|no peer matching 'phone'
+CASES
 ST=$(run status)
-check "one its group may write is refused the same way" "1|1" \
-    "$ST|$(jq -r .error "$WORK/out" | grep -c "can be written by other accounts (mode 0770)")"
-chmod 700 "$SHARED"
-ln -s "$SHARED" "$WORK/linked"
+check "and once closed, it is used with nothing said" "0|" "$ST|$(cat "$WORK/err")"
+
+# Both rules at once: a directory open to others that holds a link one of
+# them planted is closed, and the link in it passed over, not followed.
+chmod 777 "$OPEN"
+rm -f "${OPEN:?}/state.json"
+printf '{"state":"sent","peer":"elsewhere","updated":1}\n' > "$WORK/planted-state.json"
+ln -s "$WORK/planted-state.json" "$OPEN/state.json"
+ST=$(run status)
+check "one at 777 holding a state.json planted as a link: closed, said, and the link passed over, said" \
+    "0|700|1|{}|1" \
+    "$ST|$(stat -c %a "$OPEN")|$(grep -cxF "jayos-localsend: the runtime directory $OPEN was open to other accounts (mode 0777), so it was made 0700" "$WORK/err")|$(jq -c .state "$WORK/out")|$(grep -cxF "warning: ignoring $OPEN/state.json: it is a link, and nothing in the runtime directory is read through one" "$WORK/err")"
+rm -f "${OPEN:?}/state.json"
+
+chmod 777 "$OPEN"
+ln -s "$OPEN" "$WORK/linked"
 EXTRA=(QS_RUN_LOCALSEND="$WORK/linked")
 ST=$(run status)
-check "a link at its name is refused, though the directory it leads to is fine" "1|1" \
-    "$ST|$(jq -r .error "$WORK/out" | grep -c "^the runtime directory $WORK/linked is a link, not a directory")"
-EXTRA=(QS_RUN_LOCALSEND="$SHARED")
-if chown 65534 "$SHARED" 2>/dev/null && [[ "$(stat -c %u "$SHARED")" != "$(id -u)" ]]; then
+check "a link at its name is refused, and the directory it leads to is not closed through it" "1|1|777" \
+    "$ST|$(jq -r .error "$WORK/out" | grep -c "^the runtime directory $WORK/linked is a link, not a directory")|$(stat -c %a "$OPEN")"
+THEIRS="$WORK/theirs"
+mkdir "$THEIRS" && chmod 777 "$THEIRS"
+EXTRA=(QS_RUN_LOCALSEND="$THEIRS")
+if chown 65534 "$THEIRS" 2>/dev/null && [[ "$(stat -c %u "$THEIRS")" != "$(id -u)" ]]; then
     ST=$(run share "$WORK/note.txt")
-    check "and one of another account's, closed to all but it, is refused, naming its owner" "1|1" \
-        "$ST|$(jq -r .error "$WORK/out" | grep -c "^the runtime directory $SHARED belongs to uid 65534, not to this account")"
+    check "and one of another account's, open to all, is refused, naming its owner, and left as it was" "1|1|777" \
+        "$ST|$(jq -r .error "$WORK/out" | grep -c "^the runtime directory $THEIRS belongs to uid 65534, not to this account")|$(stat -c %a "$THEIRS")"
 else
     skip "a runtime directory of another account's not exercised: this account cannot give one away"
 fi
