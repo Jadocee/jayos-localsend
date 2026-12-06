@@ -500,37 +500,74 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A version 4 UUID, as the session ids and upload tokens the spec asks for.
+/// A version 4 UUID, as the session ids and upload tokens the spec asks for,
+/// or why none could be made.
 ///
-/// The tokens are what authorise an upload, so this reads the kernel's
-/// generator rather than anything seeded from the clock.
-fn uuid4() -> String {
+/// The tokens are what authorise an upload, so this takes the kernel's
+/// generator, through getrandom(2), and where that cannot answer, makes
+/// none: what wanted one -- a session, a send, a share, a download's
+/// session -- is refused. It read /dev/urandom, and where that could not be read, made a
+/// token from the clock in nanoseconds, the pid and an address on the
+/// stack, on the reasoning that a weaker token beat refusing to receive at
+/// all. It does not: a peer knows the clock to within the moment it asked,
+/// and the pid and the address are narrow ranges, so such a token can be
+/// guessed, and a token is half of what holds an upload to the sender the
+/// person accepted, the address the other. A refusal is said, and the
+/// sender can ask again.
+fn uuid4() -> io::Result<String> {
     let mut bytes = [0u8; 16];
-    match File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)) {
-        Ok(()) => {}
-        Err(e) => {
-            // /dev/urandom missing is a broken machine, not a situation to
-            // paper over quietly -- but a token derived from the clock is
-            // still better than refusing to receive at all.
-            eprintln!("jayos-localsend: could not read /dev/urandom ({e}), so tokens are weaker");
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let mixed = Sha256::hex_of(
-                format!("{nanos}:{}:{:p}", std::process::id(), &bytes as *const u8).as_bytes(),
-            );
-            for (slot, pair) in bytes.iter_mut().zip(mixed.as_bytes().chunks(2)) {
-                *slot = u8::from_str_radix(&String::from_utf8_lossy(pair), 16).unwrap_or(0);
-            }
-        }
-    }
+    random_bytes(&mut bytes)?;
 
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
 
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+    Ok(format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]))
+}
+
+/// `buf`, filled by the kernel's generator: a call a signal interrupted is
+/// made again, and one that filled part of it is asked for the rest.
+///
+/// getrandom(2) needs no file. /dev/urandom can be missing where the program
+/// runs in a sandbox or a chroot with no /dev, or out of reach once the
+/// process holds every descriptor it may, and getrandom answers all the
+/// same. With no flags it reads the urandom source, which blocks only until
+/// the kernel's generator is first seeded, at boot.
+fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match getrandom(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "getrandom gave no bytes"))
+            }
+            Ok(got) => filled += got,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// One getrandom(2) call into `buf`: how much it filled, or its error. In a
+/// test, ENOSYS for the one call the test names, as a kernel without the
+/// call answers, since nothing else makes a working kernel's generator fail
+/// (`tests::FAILING_GETRANDOM`).
+fn getrandom(buf: &mut [u8]) -> io::Result<usize> {
+    #[cfg(test)]
+    {
+        if let Some(calls) = tests::FAILING_GETRANDOM.with(std::cell::Cell::get) {
+            tests::FAILING_GETRANDOM.with(|failing| failing.set(calls.checked_sub(1)));
+            if calls == 0 {
+                return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+            }
+        }
+    }
+    // SAFETY: `buf` is valid for writes of its whole length for the call.
+    let got = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
+    if got < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(got as usize)
 }
 
 // ── this machine ─────────────────────────────────────────────────────────────
@@ -1059,7 +1096,7 @@ fn reserve_path(path: &Path) -> io::Result<(PathBuf, File)> {
     }
 
     let candidate =
-        path.with_file_name(format!("{stem}-{}{suffix}", &uuid4().replace('-', "")[..8]));
+        path.with_file_name(format!("{stem}-{}{suffix}", &uuid4()?.replace('-', "")[..8]));
     let file = opts.open(&candidate)?;
     Ok((candidate, file))
 }
@@ -1494,15 +1531,17 @@ struct Progress {
 }
 
 impl Session {
-    fn new(peer_alias: &str, files: Ordered, client_ip: &str) -> Session {
+    /// A session for `files`, a token for each, or why none could be made
+    /// (`uuid4`).
+    fn new(peer_alias: &str, files: Ordered, client_ip: &str) -> io::Result<Session> {
         let mut tokens = Ordered::default();
         for (id, _) in files.iter() {
-            tokens.push(id.clone(), Value::String(uuid4()));
+            tokens.push(id.clone(), Value::String(uuid4()?));
         }
         let total_bytes = offered_bytes(&files);
 
-        Session {
-            id: uuid4(),
+        Ok(Session {
+            id: uuid4()?,
             peer: peer_alias.to_string(),
             client_ip: client_ip.to_string(),
             files,
@@ -1511,7 +1550,7 @@ impl Session {
             progress: Mutex::new(Progress::default()),
             cancelled: AtomicBool::new(false),
             last_seen: Mutex::new(Instant::now()),
-        }
+        })
     }
 
     fn cancelled(&self) -> bool {
@@ -1659,24 +1698,32 @@ impl Server {
     ///
     /// Sessions of an earlier share go first, so a link handed out for files
     /// somebody has since stopped sharing reaches nothing.
-    fn download_session(&self, share: &Share, client_ip: &str, asked: Option<&str>) -> String {
+    ///
+    /// A new one is made before an old one is given up for it, so a session
+    /// that cannot be made (`uuid4`) costs nobody theirs.
+    fn download_session(
+        &self,
+        share: &Share,
+        client_ip: &str,
+        asked: Option<&str>,
+    ) -> io::Result<String> {
         let mut table = lock(&self.downloads);
         table.retain(|_, s| s.share == share.id);
         if let Some(id) =
             asked.filter(|id| table.get(*id).is_some_and(|s| s.client_ip == client_ip))
         {
-            return id.to_string();
+            return Ok(id.to_string());
         }
         if let Some(id) = table.iter().find(|(_, s)| s.client_ip == client_ip).map(|(id, _)| id) {
-            return id.clone();
+            return Ok(id.clone());
         }
+        let id = uuid4()?;
         if table.len() >= MAX_DOWNLOAD_SESSIONS {
             if let Some(oldest) = table.iter().min_by_key(|(_, s)| s.made).map(|(id, _)| id.clone())
             {
                 table.remove(&oldest);
             }
         }
-        let id = uuid4();
         table.insert(
             id.clone(),
             DownloadSession {
@@ -1685,7 +1732,7 @@ impl Server {
                 made: Instant::now(),
             },
         );
-        id
+        Ok(id)
     }
 
     /// Whether `id` was handed to this address, for this share.
@@ -1980,12 +2027,31 @@ fn handle_prepare_upload(
     let alias = safe_field(request.info.get("alias"), client_ip);
     server.peers.add(&request.info, client_ip);
 
+    // The session and its tokens, made before the person is asked: where the
+    // kernel's generator cannot make them (`uuid4`), the sender is refused
+    // with nothing put on screen, rather than the person asked about a
+    // transfer that could not then be granted.
+    let session = match Session::new(&alias, files, client_ip) {
+        Ok(session) => session,
+        Err(e) => {
+            eprintln!(
+                "jayos-localsend: could not make a session's tokens ({e}), so it was refused"
+            );
+            return respond(
+                writer,
+                500,
+                Some(&message("Unknown error by receiver")),
+                Outcome::Keep,
+            );
+        }
+    };
+
     // Cleared before the prompt is published, not inside the wait: the island
     // reacts the moment it sees "pending", so clearing afterwards deletes the
     // very answer it just wrote and every transfer is declined.
     let _ = fs::remove_file(cfg().decision_file());
 
-    let first = files.first().cloned().unwrap_or_else(|| json!({}));
+    let first = session.files.first().cloned().unwrap_or_else(|| json!({}));
     // Through safe_field, like the alias beside it.
     //
     // This string is the ONE thing the user reads before answering, and it was
@@ -1997,13 +2063,13 @@ fn handle_prepare_upload(
     // grows the decision row and shifts the accept and decline buttons out
     // from under the cursor that is about to answer the prompt.
     let first_name = json!(safe_field(first.get("fileName"), "file"));
-    let total = offered_bytes(&files);
+    let total = session.total_bytes;
 
     set_state(json!({
         "state": "pending",
         "peer": alias,
         "file": first_name,
-        "count": files.len(),
+        "count": session.files.len(),
         "bytes": total,
     }));
 
@@ -2014,8 +2080,11 @@ fn handle_prepare_upload(
         return respond(writer, 403, Some(&message("Rejected")), Outcome::Keep);
     }
 
-    let count = files.len();
-    let session = Arc::new(Session::new(&alias, files, client_ip));
+    let count = session.files.len();
+    // Its idle window from when it is granted, not from when the person was
+    // asked.
+    session.touch();
+    let session = Arc::new(session);
     {
         let now = Instant::now();
         let mut current = lock(&server.session);
@@ -2562,7 +2631,15 @@ fn handle_prepare_download(
     }
 
     let asked = query.get("sessionId").map(String::as_str);
-    let session_id = server.download_session(&share, client_ip, asked);
+    let session_id = match server.download_session(&share, client_ip, asked) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!(
+                "jayos-localsend: could not make a download's session ({e}), so it was refused"
+            );
+            return respond(writer, 500, Some(&message("Unknown error by receiver")), after);
+        }
+    };
     let reply = PrepareDownloadReply { info: server.our_info(), session_id, files: &share.files };
     respond_json(writer, 200, &reply, after)
 }
@@ -2743,7 +2820,24 @@ fn handle_page(
             ask(429, "Too many wrong PINs from here. Wait a minute, then try again.")
         }
         PinAnswer::Fine => {
-            let session = server.download_session(&share, client_ip, None);
+            let session = match server.download_session(&share, client_ip, None) {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!(
+                        "jayos-localsend: could not make a download's session ({e}), so a page \
+                         was refused"
+                    );
+                    let note =
+                        "<p class=\"note\">The files could not be opened just now. Try again \
+                                in a moment.</p>";
+                    return write_page(
+                        writer,
+                        500,
+                        &page(&format!("Files from {alias}"), note),
+                        after,
+                    );
+                }
+            };
             let mut rows = String::new();
             for (id, meta) in share.files.iter() {
                 let name = html_escape(&string_or(meta.get("fileName"), "file"));
@@ -3975,7 +4069,14 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
             first_name = file_name.clone();
         }
 
-        let id = uuid4();
+        let id = match uuid4() {
+            Ok(id) => id,
+            Err(e) => {
+                return emit::failure(format!(
+                    "could not make the transfer's ids ({e}), so nothing was sent"
+                ))
+            }
+        };
         let mut meta = Map::new();
         meta.insert("id".into(), json!(id));
         meta.insert("fileName".into(), json!(file_name));
@@ -4313,7 +4414,14 @@ fn cmd_share(program: &str, argv: &[String]) -> ExitCode {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| entry.clone());
 
-        let id = uuid4();
+        let id = match uuid4() {
+            Ok(id) => id,
+            Err(e) => {
+                return emit::failure(format!(
+                    "could not make the share's ids ({e}), so nothing was shared"
+                ))
+            }
+        };
         let mut meta = Map::new();
         meta.insert("id".into(), json!(id));
         meta.insert("fileName".into(), json!(file_name));
@@ -4331,8 +4439,16 @@ fn cmd_share(program: &str, argv: &[String]) -> ExitCode {
         paths.insert(id, path);
     }
 
+    let id = match uuid4() {
+        Ok(id) => id,
+        Err(e) => {
+            return emit::failure(format!(
+                "could not make the share's ids ({e}), so nothing was shared"
+            ))
+        }
+    };
     let share = Share {
-        id: uuid4(),
+        id,
         files,
         paths,
         pin: pin.unwrap_or_default(),
@@ -5408,7 +5524,7 @@ mod tests {
 
     #[test]
     fn a_cancel_from_another_address_is_not_this_senders_cancel() {
-        let session = Session::new("phone", Ordered::default(), "10.0.0.2");
+        let session = Session::new("phone", Ordered::default(), "10.0.0.2").expect("a session");
         let id = session.id.clone();
 
         assert!(
@@ -5437,7 +5553,7 @@ mod tests {
         let mut files = Ordered::default();
         files.push("one".into(), json!({"fileName": "a.txt", "size": 1}));
         files.push("two".into(), json!({"fileName": "b.txt", "size": 1}));
-        let session = Session::new("phone", files, "10.0.0.2");
+        let session = Session::new("phone", files, "10.0.0.2").expect("a session");
         let id = session.id.clone();
         let token = |file: &str| {
             session.tokens.get(file).and_then(Value::as_str).unwrap_or_default().to_string()
@@ -5519,7 +5635,7 @@ mod tests {
         let held = |id: &str, token: &str| {
             let mut files = Ordered::default();
             files.push("one".into(), json!({"fileName": "a.txt", "size": 1}));
-            let mut session = Session::new("phone", files, "10.0.0.2");
+            let mut session = Session::new("phone", files, "10.0.0.2").expect("a session");
             session.id = id.to_string();
             session.tokens = Ordered(vec![("one".into(), json!(token))]);
             session
@@ -5560,7 +5676,7 @@ mod tests {
 
     #[test]
     fn a_session_whose_sender_went_silent_gives_the_slot_up() {
-        let session = Session::new("phone", Ordered::default(), "10.0.0.2");
+        let session = Session::new("phone", Ordered::default(), "10.0.0.2").expect("a session");
         let start = Instant::now();
         assert!(!session.abandoned(start), "a session that just started is not abandoned");
         assert!(
@@ -5881,7 +5997,7 @@ mod tests {
         files.push("one".into(), json!({"fileName": "a.txt", "size": 10}));
         files.push("two".into(), json!({"fileName": "b.txt", "size": 30}));
 
-        let session = Session::new("phone", files, "10.0.0.2");
+        let session = Session::new("phone", files, "10.0.0.2").expect("a session");
         assert_eq!(session.tokens.len(), 2);
         assert_eq!(session.total_bytes, 40);
         let first = session.tokens.get("one").and_then(Value::as_str).unwrap_or("");
@@ -5915,7 +6031,7 @@ mod tests {
         let mut files = Ordered::default();
         files.push("one".into(), json!({"fileName": "a.txt", "size": 10}));
         files.push("two".into(), json!({"fileName": "b.txt", "size": 30}));
-        let session = Session::new("phone", files, "10.0.0.2");
+        let session = Session::new("phone", files, "10.0.0.2").expect("a session");
 
         let first = session.begin_upload("one").expect("a file's first upload");
         assert!(session.begin_upload("one").is_none(), "and no second beside it");
@@ -5933,23 +6049,77 @@ mod tests {
     fn progress_is_a_percentage_that_cannot_exceed_a_hundred() {
         let mut files = Ordered::default();
         files.push("one".into(), json!({"fileName": "a.txt", "size": 200}));
-        let session = Session::new("phone", files, "10.0.0.2");
+        let session = Session::new("phone", files, "10.0.0.2").expect("a session");
         assert_eq!(session.percent(0), 0);
         assert_eq!(session.percent(100), 50);
         assert_eq!(session.percent(200), 100);
         assert_eq!(session.percent(4000), 100);
 
-        let empty = Session::new("phone", Ordered::default(), "10.0.0.2");
+        let empty = Session::new("phone", Ordered::default(), "10.0.0.2").expect("a session");
         assert_eq!(empty.percent(50), 0, "no bytes means no division");
     }
 
     #[test]
     fn a_uuid_looks_like_one() {
-        let id = uuid4();
+        let id = uuid4().expect("the kernel's generator");
         assert_eq!(id.len(), 36);
         assert_eq!(id.as_bytes()[14], b'4', "version 4");
         assert!(matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b'), "variant bits");
-        assert_ne!(uuid4(), uuid4());
+        assert_ne!(uuid4().ok(), uuid4().ok());
+    }
+
+    thread_local! {
+        /// The getrandom call on this thread that answers ENOSYS, as a kernel
+        /// without the call would: `Some(n)`, the one `n` calls from now,
+        /// every other answering. The one way a test can have the kernel's
+        /// generator fail, and fail at the call it chooses.
+        pub(super) static FAILING_GETRANDOM: std::cell::Cell<Option<u32>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn the_kernels_generator_fills_whatever_it_is_asked_for() {
+        // A mebibyte, past the 256 bytes getrandom promises to answer whole
+        // in one call: however many calls it takes, all of it is filled.
+        let mut one = vec![0u8; 1 << 20];
+        let mut two = vec![0u8; 1 << 20];
+        random_bytes(&mut one).expect("a mebibyte");
+        random_bytes(&mut two).expect("and another");
+        assert_ne!(one, two, "two draws differ");
+        assert!(one[one.len() - 4096..].iter().any(|b| *b != 0), "filled to its end");
+    }
+
+    #[test]
+    fn where_the_kernels_generator_fails_no_token_is_made() {
+        // What the test needs made, made while the generator answers.
+        let dir = scratch("no-random");
+        let server = server_with(dir.join("share.json"), "");
+        let share = share_of(&dir, &[("a", b"a")], "", now_secs() + 60);
+        let failing = |call: u32| FAILING_GETRANDOM.with(|next| next.set(Some(call)));
+        let two = || {
+            let mut files = Ordered::default();
+            files.push("one".into(), json!({"fileName": "a.txt", "size": 1}));
+            files.push("two".into(), json!({"fileName": "b.txt", "size": 1}));
+            files
+        };
+
+        failing(0);
+        let refused = uuid4().expect_err("no id from anything but the generator");
+        assert_eq!(refused.raw_os_error(), Some(libc::ENOSYS), "its own error, said");
+        assert!(uuid4().is_ok(), "and one again once the generator answers");
+
+        // A session makes a token for each file, then its id: whichever of
+        // the three cannot be made, there is no session.
+        for call in 0..3 {
+            failing(call);
+            assert!(Session::new("phone", two(), "10.0.0.2").is_err(), "call {call} failing");
+        }
+        assert!(Session::new("phone", two(), "10.0.0.2").is_ok(), "and one with none failing");
+
+        failing(0);
+        assert!(server.download_session(&share, "10.0.0.2", None).is_err(), "no download's");
+        assert!(lock(&server.downloads).is_empty(), "and nothing kept in its place");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // ── the command line ─────────────────────────────────────────────────────
@@ -6489,7 +6659,13 @@ mod tests {
             );
             paths.insert(id, path);
         }
-        let share = Share { id: uuid4(), files: ordered, paths, pin: pin.to_string(), expires };
+        let share = Share {
+            id: uuid4().expect("an id"),
+            files: ordered,
+            paths,
+            pin: pin.to_string(),
+            expires,
+        };
         store::write_json(dir.join("share.json"), &share).expect("the share recorded");
         share
     }
@@ -6552,25 +6728,25 @@ mod tests {
         let server = server_with(dir.join("share.json"), "");
         let share = share_of(&dir, &[("a", b"a")], "", now_secs() + 60);
 
-        let one = server.download_session(&share, "10.0.0.2", None);
+        let one = server.download_session(&share, "10.0.0.2", None).expect("a session");
         assert_eq!(
-            server.download_session(&share, "10.0.0.2", Some(&one)),
+            server.download_session(&share, "10.0.0.2", Some(&one)).expect("a session"),
             one,
             "a refresh keeps it"
         );
         assert_eq!(
-            server.download_session(&share, "10.0.0.2", None),
+            server.download_session(&share, "10.0.0.2", None).expect("a session"),
             one,
             "and so does the page again"
         );
-        let other = server.download_session(&share, "10.0.0.3", Some(&one));
+        let other = server.download_session(&share, "10.0.0.3", Some(&one)).expect("a session");
         assert_ne!(other, one, "another address cannot take this one's session by naming it");
         assert!(server.may_download(&share, "10.0.0.2", &one));
         assert!(!server.may_download(&share, "10.0.0.3", &one), "nor download with it");
         assert!(!server.may_download(&share, "10.0.0.2", "made-up"));
 
         let next = share_of(&dir, &[("b", b"b")], "", now_secs() + 60);
-        let _ = server.download_session(&next, "10.0.0.9", None);
+        let _ = server.download_session(&next, "10.0.0.9", None).expect("a session");
         assert!(
             !server.may_download(&share, "10.0.0.2", &one),
             "an earlier share's links reach nothing"
@@ -6578,7 +6754,9 @@ mod tests {
         assert_eq!(lock(&server.downloads).len(), 1, "and its sessions are gone");
 
         for n in 0..MAX_DOWNLOAD_SESSIONS + 10 {
-            let _ = server.download_session(&next, &format!("10.1.{}.{}", n / 250, n % 250), None);
+            let _ = server
+                .download_session(&next, &format!("10.1.{}.{}", n / 250, n % 250), None)
+                .expect("a session");
         }
         assert_eq!(lock(&server.downloads).len(), MAX_DOWNLOAD_SESSIONS, "bounded");
     }

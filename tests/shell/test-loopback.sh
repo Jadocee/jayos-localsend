@@ -15,22 +15,21 @@
 # localsend-setup.sh and the doctor ask after it, `status`, and the device it
 # says it is; and a daemon and `discover` refusing a runtime directory any
 # account may write, before either binds anything. Then two daemons on one
-# network, which find each other by
-# multicast and register with each other over HTTP; `discover`, as a third
-# device, listing both; `send` from one to the other, refused for a PIN,
-# accepted and declined through the decision file as the island writes it,
-# with a checksum, a file three chunks long, a name already taken, and the
-# PIN read from a file; and
-# `share`, the page, `prepare-download`, a download and `unshare`, against the
-# daemon serving them, beta's debug log read for what it names; curl as a
-# sender, offering sizes that would make the prompt small, uploading one
-# file twice and naming one file twice; every socket a daemon holds, closed
-# across an exec; an announcement neither daemon can register with, from a
-# stand-in listening on the group's own address, which their answers reach
-# only if they are sent to the group; and a burst of three hundred
-# announcements, over which alpha's threads are counted. What each prints,
-# and each file under $RUN/localsend that JayOS's island and doctor read, is
-# held to contract/.
+# network, which find each other by multicast and register with each other
+# over HTTP, every socket each holds closed across an exec; `discover`, as a
+# third device, listing both; `send` from one to the other, refused for a
+# PIN, accepted and declined through the decision file as the island writes
+# it, with a checksum, a file three chunks long, a name already taken, and
+# the PIN read from a file; `share`, the page, `prepare-download`, a
+# download and `unshare`, against the daemon serving them, beta's debug log
+# read for what it names, and a share's ids made with /dev/urandom out of
+# reach; curl as a sender, offering sizes that would make the prompt small,
+# uploading one file twice and naming one file twice; an announcement
+# neither daemon can register with, from a stand-in listening on the group's
+# own address, which their answers reach only if they are sent to the group;
+# and a burst of three hundred announcements, over which alpha's threads are
+# counted. What each prints, and each file under $RUN/localsend that JayOS's
+# island and doctor read, is held to contract/.
 #
 # A NETWORK OF ITS OWN. The daemon joins 224.0.0.167 and announces the machine
 # there, and discover's subnet scan probes the networks it is on: run on the
@@ -552,6 +551,23 @@ ST=$(http "http://127.0.0.1:$PB/")
 check "the page says nothing is shared" "404|1" "$ST|$(grep -c 'Nothing is shared from this computer right now.' "$WORK/body")"
 ST=$(http "http://127.0.0.1:$PB/api/localsend/v2/info")
 check "and beta no longer offers the download API" "200|false" "$ST|$(jq -r .download "$WORK/body")"
+
+# getrandom(2) needs no file: with /dev/urandom reading nothing, in a mount
+# namespace of the command's own, a share's ids are made all the same, and
+# nothing is said of weaker ones, which a clock made where it could not be
+# read.
+if unshare --mount -- sh -c 'mount --bind /dev/null /dev/urandom' 2>/dev/null; then
+    prefix beta
+    unshare --mount -- sh -c 'mount --bind /dev/null /dev/urandom && exec "$@"' _ \
+        "${PREFIX[@]}" "$BIN" share "$WORK/note.txt" >"$WORK/out" 2>"$WORK/err"
+    ST=$?
+    UUID='^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+    check "share with /dev/urandom reading nothing: exit 0, its two ids made, and nothing said" "0|2|" \
+        "$ST|$(jq -r '.id, (.files | keys_unsorted[])' "$B/share.json" 2>/dev/null | grep -cE "$UUID")|$(cat "$WORK/err")"
+    run_as beta unshare >/dev/null
+else
+    skip "ids made with /dev/urandom out of reach not exercised: /dev/null could not be bound over it here"
+fi
 
 echo
 echo "cancel, as alpha, with nothing in flight"
