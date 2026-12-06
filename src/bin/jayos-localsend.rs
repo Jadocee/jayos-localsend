@@ -1366,6 +1366,8 @@ struct Session {
 struct Progress {
     done_bytes: i64,
     completed: HashSet<String>,
+    /// The files whose upload is under way, one request each.
+    uploading: HashSet<String>,
 }
 
 impl Session {
@@ -1407,6 +1409,55 @@ impl Session {
             return 0;
         }
         (done * 100 / self.total_bytes).min(100)
+    }
+
+    /// `file_id`'s upload, while no other is under way and the file has not
+    /// arrived; `None` otherwise.
+    ///
+    /// A token was good for any number of uploads, so a sender accepted for
+    /// two files could send the first again and again, each copy kept beside
+    /// the last under the next free name, until the disk was full -- where
+    /// the person had accepted the bytes the prompt showed, once -- and two
+    /// uploads of one file at the same time were each written whole. LocalSend's
+    /// own server takes a file's upload only while the file is pending, and
+    /// answers one already under way or finished with 403 "Invalid token or IP
+    /// address" (`upload` in packages/core/src/http/server/v2.rs, read). An
+    /// upload that fails removes what it wrote and gives the file back, so
+    /// the disk holds one copy of each file at most, whatever a sender tries.
+    fn begin_upload<'a>(&'a self, file_id: &'a str) -> Option<UploadClaim<'a>> {
+        let mut progress = lock(&self.progress);
+        if progress.completed.contains(file_id) || !progress.uploading.insert(file_id.to_string()) {
+            return None;
+        }
+        Some(UploadClaim { session: self, file_id })
+    }
+}
+
+/// A file's upload under way, given back however its handler leaves -- an
+/// early return, a failure or a panic -- unless the file arrived.
+///
+/// A drop rather than a removal at each way out, for the reason
+/// `PromptGuard` gives: one way out that forgot would leave the file taken
+/// for the life of the session, and its sender refused for good.
+struct UploadClaim<'a> {
+    session: &'a Session,
+    file_id: &'a str,
+}
+
+impl UploadClaim<'_> {
+    /// The file arrived whole: its bytes counted, and the file never taken
+    /// again. Whether every file of the session has now arrived.
+    fn arrived(self, bytes: u64) -> bool {
+        let mut progress = lock(&self.session.progress);
+        progress.done_bytes += bytes as i64;
+        progress.completed.insert(self.file_id.to_string());
+        progress.completed.len() >= self.session.files.len()
+    }
+}
+
+impl Drop for UploadClaim<'_> {
+    fn drop(&mut self) {
+        lock(&self.session.progress).uploading.remove(self.file_id);
     }
 }
 
@@ -1901,16 +1952,20 @@ fn handle_upload(
     }
 
     // Spec 4.2 pairs token and IP in one error for a reason: a token leaked to
-    // another host is still not usable from it.
+    // another host is still not usable from it. A file under way or arrived
+    // is answered the same, as LocalSend's server answers it (begin_upload).
     let expected_token = session.tokens.get(&file_id).and_then(Value::as_str).unwrap_or("");
-    if expected_token != token || client_ip != session.client_ip {
+    let claim = (expected_token == token && client_ip == session.client_ip)
+        .then(|| session.begin_upload(&file_id))
+        .flatten();
+    let Some(claim) = claim else {
         return respond(
             writer,
             403,
             Some(&message("Invalid token or IP address")),
             close_if_body(req),
         );
-    }
+    };
 
     // Authorised, so the sender is alive: the idle window starts again here as
     // well as on each chunk, because a large file that is slow to start still
@@ -2083,12 +2138,7 @@ fn handle_upload(
                 }
             }
 
-            let finished = {
-                let mut progress = lock(&session.progress);
-                progress.done_bytes += received.bytes as i64;
-                progress.completed.insert(file_id.clone());
-                progress.completed.len() >= session.files.len()
-            };
+            let finished = claim.arrived(received.bytes);
 
             let outcome = respond(writer, 200, None, outcome);
 
@@ -5293,6 +5343,25 @@ mod tests {
         let second = session.tokens.get("two").and_then(Value::as_str).unwrap_or("");
         assert_ne!(first, second, "one token per file, not one per session");
         assert_eq!(first.len(), 36, "a uuid4 in the usual form");
+    }
+
+    #[test]
+    fn each_file_is_taken_once_and_not_while_it_is_arriving() {
+        let mut files = Ordered::default();
+        files.push("one".into(), json!({"fileName": "a.txt", "size": 10}));
+        files.push("two".into(), json!({"fileName": "b.txt", "size": 30}));
+        let session = Session::new("phone", files, "10.0.0.2");
+
+        let first = session.begin_upload("one").expect("a file's first upload");
+        assert!(session.begin_upload("one").is_none(), "and no second beside it");
+        drop(first);
+        let again = session.begin_upload("one").expect("given back by an upload that failed");
+        assert!(!again.arrived(10), "one file of two");
+        assert!(session.begin_upload("one").is_none(), "a file that arrived is never taken again");
+        let other = session.begin_upload("two").expect("the other file");
+        assert!(other.arrived(30), "and with it, every file");
+        assert_eq!(lock(&session.progress).done_bytes, 40, "each file's bytes counted once");
+        assert!(lock(&session.progress).uploading.is_empty(), "nothing left under way");
     }
 
     #[test]

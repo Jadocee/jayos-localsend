@@ -398,6 +398,37 @@ check "every state the island was shown is one states.txt lists" "" \
     "$(for f in "$A/state.json" "$B/state.json"; do jq -r .state "$f"; done | grep -vxF -f <(grep -vE '^[[:space:]]*(#|$)' "$CONTRACT/states.txt"))"
 
 echo
+echo "an accepted sender, uploading one file twice"
+# curl as the sender, so a file can be sent again: alpha is offered two files,
+# accepts through its decision file, and is then sent the first one twice.
+# A token is good for one upload of its file, so the second is refused and
+# nothing more lands; without that, every repeat was kept beside the last.
+OFFER='{"info":{"alias":"curl","version":"2.1","deviceModel":"Linux","deviceType":"desktop","fingerprint":"curl","port":53317,"protocol":"http","download":false},"files":{"f1":{"id":"f1","fileName":"twice.txt","size":5,"fileType":"text/plain"},"f2":{"id":"f2","fileName":"other.txt","size":5,"fileType":"text/plain"}}}'
+rm -f "$A/state.json"
+curl -s --noproxy '*' --max-time 30 -o "$WORK/granted" -w '%{http_code}' -X POST \
+    -H 'Content-Type: application/json' --data "$OFFER" \
+    "http://127.0.0.1:$PA/api/localsend/v2/prepare-upload" > "$WORK/granted.status" &
+OFFERING=$!
+until_true 100 grep -qs '"state": "pending"' "$A/state.json" && printf 'accept' > "$A/decision"
+wait "$OFFERING"
+SID=$(jq -r .sessionId "$WORK/granted" 2>/dev/null)
+upload() { # upload <file id>: five bytes, as the file the offer named
+    http "http://127.0.0.1:$PA/api/localsend/v2/upload?sessionId=$SID&fileId=$1&token=$(jq -r ".files.$1" "$WORK/granted")" \
+        -X POST -H 'Content-Type: application/octet-stream' --data-binary hello
+}
+check "alpha grants a session with a token for each file" "200|f1 f2" \
+    "$(cat "$WORK/granted.status")|$(keys_of "$WORK/granted" .files)"
+ST=$(upload f1)
+check "the first file's upload: 200, and it is in alpha's LOCALSEND_DIR" "200|hello" "$ST|$(cat "$RECEIVED/twice.txt" 2>&1)"
+ST=$(upload f1)
+check "the same file again, with its token: 403, as LocalSend answers it, and no second copy" \
+    '403|{"message":"Invalid token or IP address"}|twice.txt' \
+    "$ST|$(jq -c . "$WORK/body")|$(cd "$RECEIVED" && ls twice* | paste -sd'|' -)"
+ST=$(upload f2)
+check "the other file still arrives, and with it the transfer" "200|received|2" \
+    "$ST|$(until_true 50 grep -qs '"state": "received"' "$A/state.json"; jq -r '[.state, .total] | map(tostring) | join("|")' "$A/state.json")"
+
+echo
 echo "share, from beta to a browser, behind beta's PIN"
 ST=$(run_as beta share "$WORK/big.bin")
 check "share: exit 0, one document, in offer-keys.txt's order" "0|1|$(listed "$CONTRACT/offer-keys.txt")" \
