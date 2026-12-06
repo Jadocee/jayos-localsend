@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -39,8 +40,18 @@ pub fn write_atomic(path: impl AsRef<Path>, contents: &[u8]) -> io::Result<()> {
         std::process::id()
     ));
 
+    // Made new, never opened where it stands: `create_new` is O_EXCL, which
+    // refuses any name already there, a link among them, so nothing is
+    // written through a link planted at the temporary's name -- a name a
+    // pid makes easy to guess -- and then renamed into the file's place.
+    // A leftover of an earlier run under the same pid is removed first;
+    // remove_file takes a link away rather than what it names. 0600, since
+    // what is kept here is the person's own, a share's PIN among it, and
+    // the rename keeps the mode the file was made with.
+    let _ = fs::remove_file(&tmp);
     let result = (|| {
-        let mut file = fs::File::create(&tmp)?;
+        let mut file =
+            fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         file.write_all(contents)?;
         // Flushed to disk before the rename. Without it the rename can be
         // recorded while the contents are still in the page cache, and a power
@@ -144,6 +155,27 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn writes_through_no_link_and_keeps_the_file_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("writes_through_no_link");
+        let elsewhere = dir.join("elsewhere");
+        fs::write(&elsewhere, b"untouched").unwrap();
+        // The temporary's name, taken first by a link to another file.
+        let p = dir.join("e.json");
+        let planted = dir.join(format!(".e.json.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&elsewhere, &planted).unwrap();
+
+        write_json(&p, &serde_json::json!({"e": 5})).unwrap();
+        assert_eq!(fs::read(&elsewhere).unwrap(), b"untouched", "nothing written through the link");
+        assert!(fs::symlink_metadata(&p).unwrap().is_file(), "the file is a file, not the link");
+        let back: serde_json::Value = read_json(&p).unwrap();
+        assert_eq!(back["e"], 5);
+        let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "readable and writable by its owner alone: {mode:o}");
         fs::remove_file(&p).ok();
     }
 

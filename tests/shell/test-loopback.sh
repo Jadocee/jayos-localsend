@@ -456,6 +456,8 @@ check "naming the file, asking the PIN beta receives with, and no address, loopb
     '["big.bin"]|true|[]' "$(jq -c .files "$WORK/out")|$(jq -c .pin "$WORK/out")|$(jq -c .urls "$WORK/out")"
 SUMMARY=$(jq -c . "$WORK/out")
 check "share.json's keys are share-keys.txt's, in its order" "$(listed "$CONTRACT/share-keys.txt")" "$(keys_of "$B/share.json")"
+check "and share.json, where a share's own PIN is kept, and state.json are their owner's alone" "600|600" \
+    "$(stat -c %a "$B/share.json")|$(stat -c %a "$B/state.json")"
 ST=$(run_as beta status)
 check "status carries the same as its share" "0|$SUMMARY" "$ST|$(jq -c .share "$WORK/out")"
 ST=$(http "http://127.0.0.1:$PB/api/localsend/v2/info")

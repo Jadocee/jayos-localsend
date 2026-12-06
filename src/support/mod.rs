@@ -40,8 +40,14 @@
 //! The edits are two module paths -- `crate::emit` in `cli`, and a doc link
 //! in `emit` -- since the modules sit under `support` here. They are the same
 //! two jayos-todoist's copies carry, and `cli`, `emit` and `paths` are byte
-//! for byte that repository's `src/support/{cli,emit,paths}.rs`. `store`,
-//! `sysfs` and `sha256` needed none, and are byte for byte JayOS's.
+//! for byte that repository's `src/support/{cli,emit,paths}.rs`. `sysfs` and
+//! `sha256` needed none, and are byte for byte JayOS's.
+//!
+//! `store` carries one fix of its own: `write_atomic` makes its temporary
+//! with O_EXCL, after taking away whatever stood at its name, and with mode
+//! 0600, where JayOS's opened that name with `File::create`, following a
+//! link planted there and leaving the file as the umask said. Its test,
+//! `writes_through_no_link_and_keeps_the_file_to_its_owner`, is this copy's.
 //!
 //! A fix to one copy is a fix to one copy: a change to any of these files in
 //! JayOS is carried here by hand, diffed from the commit above.
