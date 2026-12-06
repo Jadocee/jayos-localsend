@@ -97,12 +97,13 @@ step_build() {
 
 # What the binary needs at run time is what depends= installs, and nothing
 # more: glibc's libc, libm and loader, and gcc-libs' libgcc_s for the
-# unwinder std still links with panic = "abort". TLS is rustls, and ring's
-# assembly is linked in, so no libssl or libcrypto -- a NEEDED entry for one
-# would be a dependency that arrived with a crate update unannounced, and a
-# program that links a library depends= does not install runs on the build
-# machine and nowhere else. readelf is binutils', which base-devel brings and
-# makepkg requires.
+# unwinder std still links with panic = "abort". TLS is rustls, and AWS-LC's
+# C and assembly, which aws-lc-sys compiles with the C compiler, are linked
+# in, so no libssl or libcrypto -- a NEEDED entry for one would be a
+# dependency that arrived with a crate update unannounced, and a program that
+# links a library depends= does not install runs on the build machine and
+# nowhere else. readelf is binutils', which base-devel brings and makepkg
+# requires.
 links_only_depends() { # links_only_depends <binary>
     local needed outside
     command -v readelf >/dev/null 2>&1 || die "readelf is not installed (binutils), so what ${1##*/} links cannot be read"

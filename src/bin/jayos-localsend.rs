@@ -2777,10 +2777,11 @@ fn identity() -> Result<&'static Identity, String> {
 impl Identity {
     /// An ECDSA P-256 key, and a certificate it signs itself. P-256 because
     /// every TLS stack takes it and making one costs nothing; an RSA key,
-    /// which LocalSend's apps make, is one rcgen cannot make with ring. The
-    /// certificate has rcgen's dates, 1975 to 4096, as LocalSend's current
-    /// ones do: one that lives as long as this process has nothing to expire
-    /// for.
+    /// which LocalSend's apps make, takes aws-lc-rs a measurable pause to
+    /// make and buys nothing from a peer that takes any key it can verify.
+    /// The certificate has rcgen's dates, 1975 to 4096, as LocalSend's
+    /// current ones do: one that lives as long as this process has nothing to
+    /// expire for.
     fn generate() -> Result<Identity, String> {
         let key = rcgen::KeyPair::generate()
             .map_err(|e| format!("could not make this machine's key for https: {e}"))?;
@@ -2805,7 +2806,7 @@ impl Identity {
 /// machine's presented.
 fn pinned_tls(pin: Pin) -> Result<Arc<rustls::ClientConfig>, String> {
     let identity = identity()?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier =
         Arc::new(PinnedPeer { pin, algorithms: provider.signature_verification_algorithms });
     let config = rustls::ClientConfig::builder_with_provider(provider)
@@ -2827,7 +2828,7 @@ fn pinned_tls(pin: Pin) -> Result<Arc<rustls::ClientConfig>, String> {
 /// The TLS of a request to a peer: none for http, and for https a handshake
 /// held to the peer's certificate.
 ///
-/// Made as ureq's own rustls connector is (src/tls/rustls.rs in ureq 3.5.2),
+/// Made as ureq's own rustls connector is (src/tls/rustls.rs in ureq 3.6.0),
 /// with its verifier and its client certificate this program's: ureq's
 /// TlsConfig takes a client certificate, but has no room for a verifier of
 /// the caller's own.
@@ -6024,6 +6025,8 @@ mod tests {
         /// connection that resumes an earlier session is not shown the
         /// certificate again, and is not verified again, but carries it.
         certificate: Option<String>,
+        /// The key exchange its handshake settled on.
+        group: Option<rustls::NamedGroup>,
     }
 
     /// A LocalSend device with its encryption on, as far as the requests this
@@ -6137,7 +6140,7 @@ mod tests {
     /// which need not be the certificate's: through a resolver, since
     /// `with_single_cert` refuses a key that is not.
     fn tls_peer_presenting(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> TlsPeer {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let signing = provider.key_provider.load_private_key(key).expect("a signing key");
         let fingerprint = Pin::of(&cert).to_string();
         let seen = Arc::new(Mutex::new(Seen::default()));
@@ -6218,7 +6221,13 @@ mod tests {
         let body = bytes[head + 4..].to_vec();
         let presented = tls.conn.peer_certificates().and_then(|c| c.first()).map(|c| Pin::of(c));
         let certificate = presented.map(|pin| pin.to_string());
-        lock(seen).requests.push(Asked { target: target.clone(), body: body.clone(), certificate });
+        let group = tls.conn.negotiated_key_exchange_group().map(|group| group.name());
+        lock(seen).requests.push(Asked {
+            target: target.clone(),
+            body: body.clone(),
+            certificate,
+            group,
+        });
 
         let path = target.split('?').next().unwrap_or("");
         let (code, reply) = if path == format!("{API}/register") {
@@ -6283,6 +6292,17 @@ mod tests {
         assert_eq!(seen.requests.len(), 1);
         assert_eq!(seen.requests[0].target, format!("{API}/register"));
         assert_eq!(seen.requests[0].certificate.as_ref(), Some(ours));
+        // aws-lc-rs's first offer, which a peer whose TLS has it takes: a
+        // hybrid of X25519 and ML-KEM-768, so a recording of the transfer is
+        // not opened by a key exchange broken later.
+        assert_eq!(seen.requests[0].group, Some(rustls::NamedGroup::X25519MLKEM768));
+    }
+
+    #[test]
+    fn an_https_peer_is_offered_the_hybrid_post_quantum_key_exchange_first() {
+        let config = pinned_tls(Pin::of(b"a peer")).expect("a configuration for it");
+        let offered: Vec<_> = config.crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(offered.first(), Some(&rustls::NamedGroup::X25519MLKEM768), "{offered:?}");
     }
 
     #[test]
