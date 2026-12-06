@@ -1106,6 +1106,19 @@ impl Request {
         without_fragment.split('?').next().unwrap_or("")
     }
 
+    /// The request as the debug log names it: its method and path, and never
+    /// its query.
+    ///
+    /// The query is where the protocol carries what proves a request may be
+    /// answered -- a prepare-upload's and a prepare-download's `pin`, an
+    /// upload's `token` and every session's id -- and the log took the whole
+    /// target, so LOCALSEND_DEBUG put the PIN receiving asks, as the peer
+    /// typed it, on stderr, and from there into whatever keeps the shell's
+    /// output.
+    fn logged(&self) -> String {
+        format!("{} {}", self.method, self.path())
+    }
+
     /// parse_qs, reduced to what `[0]` on each list gave: the first value.
     fn query(&self) -> HashMap<String, String> {
         let mut out = HashMap::new();
@@ -1671,7 +1684,7 @@ fn handle_connection(stream: TcpStream, server: &Server) {
     let mut reader = BufReader::new(stream);
 
     while let Some(request) = read_request(&mut reader) {
-        debug(format_args!("{client_ip} {} {}", request.method, request.target));
+        debug(format_args!("{client_ip} {}", request.logged()));
         let outcome = route(&mut reader, &mut writer, &request, server, &client_ip);
         if outcome == Outcome::Close || request.wants_close() {
             break;
@@ -5184,6 +5197,14 @@ mod tests {
         assert_eq!(request("/x").query().get("pin"), None);
         // The first value wins, as `[0]` did.
         assert_eq!(request("/x?pin=1&pin=2").query().get("pin").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn the_log_names_a_request_by_its_path_and_never_its_query() {
+        let asked = request("/api/localsend/v2/upload?sessionId=s-1&fileId=f-1&token=t-1#x");
+        assert_eq!(asked.logged(), "POST /api/localsend/v2/upload");
+        let asked = request("/api/localsend/v2/prepare-upload?pin=2468");
+        assert_eq!(asked.logged(), "POST /api/localsend/v2/prepare-upload", "nor the PIN");
     }
 
     #[test]

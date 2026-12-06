@@ -183,7 +183,7 @@ prefix() {
             XDG_CONFIG_HOME="$WORK/$device/config")
     case $device in
         alpha) PREFIX+=(LOCALSEND_DIR="$WORK/alpha/received") ;;
-        beta)  PREFIX+=(LOCALSEND_PIN=2468) ;;
+        beta)  PREFIX+=(LOCALSEND_PIN=2468 LOCALSEND_DEBUG=) ;;
     esac
 }
 run_as() { # run_as <device> <args...>: stdout to $WORK/out, stderr to $WORK/err, the status echoed
@@ -478,6 +478,9 @@ check "with it: the file on offer, its size, and beta as the device" "200|big.bi
 ST=$(http "http://127.0.0.1:$PB/api/localsend/v2/download?sessionId=$SESSION&fileId=$FILE_ID")
 check "and the download is the file, byte for byte, as an attachment named for it" "200|same|1" \
     "$ST|$(cmp -s "$WORK/body" "$WORK/big.bin" && echo same)|$(grep -c 'Content-Disposition: attachment; filename="big.bin"' "$WORK/head")"
+
+check "beta's debug log names each request by its path, never by its PIN, token or session" "yes|0" \
+    "$(grep -qs ' POST /api/localsend/v2/prepare-download$' "$WORK/beta/daemon.err" && echo yes)|$(grep -cE 'pin=|token=|sessionId=' "$WORK/beta/daemon.err")"
 
 ST=$(run_as beta unshare)
 check "unshare: exit 0, said, and share.json gone" '0|{"message":"stopped sharing","ok":true}|absent' \
