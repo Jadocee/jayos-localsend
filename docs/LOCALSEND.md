@@ -51,7 +51,8 @@ come from getrandom(2), and none is made where it fails.
 
 Every verb but `port-free` reads or writes the runtime directory, and each
 answers 1, with the envelope, where that directory may not be used, before
-it reads, writes, binds or joins anything (*The files*).
+it reads or writes anything there, binds a port or joins the group; `send`
+and `share` read a PIN file first (*The files*, *Sending*).
 
 No verb, or one it does not have, is refused with exit 2 and an envelope
 naming the verbs it has. An option a verb does not take is refused with 2 and
@@ -389,31 +390,31 @@ the write over a link, and `test-loopback.sh`, share.json and state.json at
 
 **The directory itself** is used only where it is this account's own: every
 verb that reads or writes there -- all but `port-free` -- asks first, before
-it reads, writes, binds or joins anything, and refuses, with 1 and an envelope
-saying why and what to do, a directory that is a link, not a directory, not
-owned by the effective uid, or writable by its group or by others; one others
-may only read is used. A missing one is made 0700, as is each parent made with
-it, where they were made as the umask said, 0755 on most machines; a file's
-write makes it again the same way, should it be taken away under a running
-daemon. What is read there decides what is done -- the daemon serves the files
-share.json names and takes `decision` as the person's answer, `send` dials the
-address peers.json gives, `cancel` tells the peer `session` names, and
-`status` is what the page shows -- and where JayOS puts it, under
-$XDG_RUNTIME_DIR, it is the person's own; `QS_RUN_LOCALSEND` can name any
-other, and in one another account may write, that account could plant any of
-those, or swap one this program wrote for its own, which O_EXCL does not stop.
-`paths::widget_dir` and `store::write_atomic` make the directories, each now
-differing from JayOS's copy by that (`src/support/mod.rs`). **Run**: the unit
-tests of the check over the modes others may and may not write, a link, a
-file, nothing and another account's directory, and of the directories made
-0700; `test-cli.sh`, a missing directory made 0700 with its parent, one others
-may only read used, and status, cancel, unshare, share and send refused over
-one anybody may write, writing nothing there, and over one its group may
-write, a link and another account's; and `test-loopback.sh`, the daemon and
-`discover` refused the same way before either binds anything. **Read**: a
-directory replaced between the check and a later read of it, in a parent
-another account may write, which no test makes: the check is of the directory,
-not of each file in it.
+it reads or writes anything there, binds a port or joins the group, and
+refuses, with 1 and an envelope saying why and what to do, a directory that is
+a link, not a directory, not owned by the effective uid, or writable by its
+group or by others; one others may only read is used. A missing one is made
+0700, as is each parent made with it, where they were made as the umask said,
+0755 on most machines; a file's write makes it again the same way, should it
+be taken away under a running daemon. What is read there decides what is done
+-- the daemon serves the files share.json names and takes `decision` as the
+person's answer, `send` dials the address peers.json gives, `cancel` tells the
+peer `session` names, and `status` is what the page shows -- and where JayOS
+puts it, under $XDG_RUNTIME_DIR, it is the person's own; `QS_RUN_LOCALSEND`
+can name any other, and in one another account may write, that account could
+plant any of those, or swap one this program wrote for its own, which O_EXCL
+does not stop. `paths::widget_dir` and `store::write_atomic` make the
+directories, each now differing from JayOS's copy by that
+(`src/support/mod.rs`). **Run**: the unit tests of the check over the modes
+others may and may not write, a link, a file, nothing and another account's
+directory, and of the directories made 0700; `test-cli.sh`, a missing
+directory made 0700 with its parent, one others may only read used, and
+status, cancel, unshare, share and send refused over one anybody may write,
+writing nothing there, and over one its group may write, a link and another
+account's; and `test-loopback.sh`, the daemon and `discover` refused the same
+way before either binds anything. **Read**: a directory replaced between the
+check and a later read of it, in a parent another account may write, which no
+test makes: the check is of the directory, not of each file in it.
 
 | File | Written by | Read by |
 |---|---|---|

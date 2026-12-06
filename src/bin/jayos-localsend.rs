@@ -285,8 +285,9 @@ impl Cfg {
 /// another account may write, that account can plant any of those files,
 /// or swap one this program wrote for its own -- O_EXCL keeps a write from
 /// going through a link, not a file from being replaced after it. So each
-/// verb that reads or writes there asks, before it reads or writes anything,
-/// and refuses; `port-free`, which touches nothing there, does not.
+/// verb that reads or writes there asks, before it reads or writes anything
+/// there, binds a port or joins the group, and refuses; `port-free`, which
+/// touches nothing there, does not.
 ///
 /// Others' writes are the line, not their reads: a write is what plants a
 /// file, and the files themselves are made 0600 (`store::write_atomic`), so
