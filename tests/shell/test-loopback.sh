@@ -19,11 +19,14 @@
 # accepted and declined through the decision file as the island writes it,
 # with a checksum, a file three chunks long, and a name already taken; and
 # `share`, the page, `prepare-download`, a download and `unshare`, against the
-# daemon serving them; and an announcement neither daemon can register with,
-# from a stand-in listening on the group's own address, which their answers
-# reach only if they are sent to the group. What each prints, and each file
-# under $RUN/localsend that JayOS's island and doctor read, is held to
-# contract/.
+# daemon serving them, beta's debug log read for what it names; curl as a
+# sender, offering sizes that would make the prompt small and uploading one
+# file twice; an announcement neither daemon can register with, from a
+# stand-in listening on the group's own address, which their answers reach
+# only if they are sent to the group; and a burst of three hundred
+# announcements, over which alpha's threads are counted. What each prints,
+# and each file under $RUN/localsend that JayOS's island and doctor read, is
+# held to contract/.
 #
 # A NETWORK OF ITS OWN. The daemon joins 224.0.0.167 and announces the machine
 # there, and discover's subnet scan probes the networks it is on: run on the
