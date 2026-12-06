@@ -27,14 +27,15 @@ each file once; the bytes a prompt shows cannot be made small by the sizes
 offered; the debug log names a request by its path alone; at most sixteen
 announcements are answered at once; and each file under the runtime
 directory is made new, never through a link, and its owner's alone. And six
-after those, each said where it belongs: `send` and `share` read a PIN from
-a file of the caller's own, where `--pin` shows it to every account; the
-runtime directory is used only where it is this account's own and closed to
-other accounts' writes, and is made 0700; an upload's session and token,
+after those, each said where it belongs: `send` and `share` read a PIN from a
+file of the caller's own, where `--pin` shows it to every account; the runtime
+directory is used only where it is this account's own, made 0700 where it is
+missing or open to others, and each file in it read only where it is a regular
+file of this account's own, through no link; an upload's session and token,
 and a cancel's session, are compared in constant time, the address first; a
-prepare-upload that names one file twice is refused with 400; the two
-sockets made through libc are closed across an exec; and ids and tokens
-come from getrandom(2), and none is made where it fails.
+prepare-upload that names one file twice is refused with 400; the two sockets
+made through libc are closed across an exec; and ids and tokens come from
+getrandom(2), and none is made where it fails.
 
 ## The verbs
 
@@ -49,10 +50,11 @@ come from getrandom(2), and none is made where it fails.
 | `unshare` | a person | the envelope | 0, or 1 where share.json cannot be removed |
 | `port-free [PORT]` | `localsend-setup.sh`, as an `if` | nothing | 0 free, 1 taken |
 
-Every verb but `port-free` reads or writes the runtime directory, and each
-answers 1, with the envelope, where that directory may not be used, before
-it reads or writes anything there, binds a port or joins the group; `send`
-and `share` read a PIN file first (*The files*, *Sending*).
+Every verb but `port-free` reads or writes the runtime directory, and each,
+before it reads or writes anything there, binds a port or joins the group,
+makes it 0700 where it is this account's own and open to others, saying so
+once on stderr, and answers 1, with the envelope, where it may not be used
+at all; `send` and `share` read a PIN file first (*The files*, *Sending*).
 
 No verb, or one it does not have, is refused with exit 2 and an envelope
 naming the verbs it has. An option a verb does not take is refused with 2 and
@@ -390,31 +392,65 @@ the write over a link, and `test-loopback.sh`, share.json and state.json at
 
 **The directory itself** is used only where it is this account's own: every
 verb that reads or writes there -- all but `port-free` -- asks first, before
-it reads or writes anything there, binds a port or joins the group, and
-refuses, with 1 and an envelope saying why and what to do, a directory that is
-a link, not a directory, not owned by the effective uid, or writable by its
-group or by others; one others may only read is used. A missing one is made
-0700, as is each parent made with it, where they were made as the umask said,
-0755 on most machines; a file's write makes it again the same way, should it
-be taken away under a running daemon. What is read there decides what is done
--- the daemon serves the files share.json names and takes `decision` as the
-person's answer, `send` dials the address peers.json gives, `cancel` tells the
-peer `session` names, and `status` is what the page shows -- and where JayOS
-puts it, under $XDG_RUNTIME_DIR, it is the person's own; `QS_RUN_LOCALSEND`
-can name any other, and in one another account may write, that account could
-plant any of those, or swap one this program wrote for its own, which O_EXCL
-does not stop. `paths::widget_dir` and `store::write_atomic` make the
-directories, each now differing from JayOS's copy by that
-(`src/support/mod.rs`). **Run**: the unit tests of the check over the modes
-others may and may not write, a link, a file, nothing and another account's
-directory, and of the directories made 0700; `test-cli.sh`, a missing
-directory made 0700 with its parent, one others may only read used, and
-status, cancel, unshare, share and send refused over one anybody may write,
-writing nothing there, and over one its group may write, a link and another
-account's; and `test-loopback.sh`, the daemon and `discover` refused the same
-way before either binds anything. **Read**: a directory replaced between the
-check and a later read of it, in a parent another account may write, which no
-test makes: the check is of the directory, not of each file in it.
+it reads or writes anything there, binds a port or joins the group. Where
+JayOS puts it, under $XDG_RUNTIME_DIR, it is the person's own;
+`QS_RUN_LOCALSEND` can name any other, and one another account may write is
+one it could plant files in. A link, anything but a directory, and a directory
+of another account's are refused, with 1 and an envelope saying why and what
+to do. One of this account's own that is open to others in any way -- writable
+by its group or by others, as an earlier version made it under a umask of 002,
+or only readable -- is made 0700, said once on stderr, and used: refused, as
+it was, it stopped LocalSend outright for a person whose directory sat under
+$XDG_RUNTIME_DIR, which is 0700 itself and where no other account could ever
+have reached it. The name is asked of first, so that a link and anything but a
+directory are each said as what they are; then the directory is opened with
+O_DIRECTORY and O_NOFOLLOW, asked through that descriptor whose it is, and
+closed through it, so the mode lands on the directory that was asked whose it
+is, and a link at the name by then is refused, not followed. A missing
+directory is made 0700, as is each parent made with it, where they were made
+as the umask said, 0755 on most machines; a file's write makes it again the
+same way, should it be taken away under a running daemon. `paths::widget_dir`
+and `store::write_atomic` make the directories, each now differing from
+JayOS's copy by that (`src/support/mod.rs`).
+
+**Each file in it** is read only where it is this account's own: opened with
+O_NOFOLLOW, so a link at its name is not followed, and O_NONBLOCK, so a FIFO
+there does not hold the reader until something writes to it, and read only
+where what was opened is a regular file owned by the effective uid. Anything
+else is passed over as though it were absent, as a file that cannot be parsed
+is, and said once on stderr, once for each name, since the daemon reads
+share.json at every request. What is read there decides what is done -- the
+daemon serves the files share.json names and takes `decision` as the person's
+answer, `send` dials the address peers.json gives, `cancel` tells the peer
+`session` names, and `status` is what the page shows -- and a directory
+another account could once write may hold what it planted then, or a link to a
+file of this account's own. Writing already held: each file is written to a
+temporary made new with O_EXCL and renamed over its name, which follows no
+link and replaces whatever stood there, and a removal takes a link away, never
+what it names. settings.json, outside the directory and often a link into a
+person's dotfiles, is read as before. **Run**: the unit tests of the
+directory, closed from nine modes, 0777 and 0770 to 0755 and 0711 with the
+sticky and setgid bits among them, and left at 0700, a link refused from the
+name and from the descriptor with what it leads to left open, and a file,
+nothing and another account's open directory refused and left as they were; of
+the directories made 0700; and of the files, a decision and a share.json
+reached through a link, a directory, a FIFO and another account's file holding
+a share, each passed over; `test-cli.sh`, a missing directory made 0700 with
+its parent, status, cancel, unshare, share and send each over a directory of
+their own at 777, 770 or 755, closed, said once and answering as they would
+anyway, one at 777 holding a planted link closed and the link passed over, and
+a link and another account's directory refused; and links planted as
+state.json, peers.json, port.json and session, a FIFO as port.json and another
+account's share.json, each passed over and said; and `test-loopback.sh`, a
+daemon closing its directory at 777 and listening, `discover` closing one at
+770, both refused over a link before either binds anything, and a decision
+planted as a link to an accept during a prompt, passed over while the prompt
+waits on. **Read**: a name that changes between the name's test and the
+descriptor's, which no test can make happen between the two, so the
+descriptor's half is held to a link by being given one directly; and a hard
+link planted to a file of this account's own, which the owner's test passes
+and the kernel's fs.protected_hardlinks, on by default, keeps any other
+account from making.
 
 | File | Written by | Read by |
 |---|---|---|
@@ -485,53 +521,66 @@ defaults and the Android claim, from the protocol's section 1.
 
 ## What has run, and what has only been read
 
-Run, in a container that is not Arch: `cargo test`, 92 cases in the program
+Run, in a container that is not Arch: `cargo test`, 93 cases in the program
 and 34 in `src/support/`, among them three end to end over a socket on
-loopback and eight with a rustls server on loopback standing in for an
-https peer; `tests/shell/test-cli.sh`, 113 cases over the built program;
-`tests/shell/test-loopback.sh`, 75 cases, with the daemons in a user, network,
+loopback and eight with a rustls server on loopback standing in for an https
+peer; `tests/shell/test-cli.sh`, 118 cases over the built program;
+`tests/shell/test-loopback.sh`, 78 cases, with the daemons in a user, network,
 UTS and PID namespace of their own, laid out for multicast without `ip`;
 `tests/shell/test-packaging.sh` and `tests/shell/test-release.sh`, which
 `docs/RELEASES.md` describes; `packaging/steps.sh build` and `check`, both
 suites over the release build; rustfmt and Clippy 1.100 clean; the crate built
-and tested with Rust 1.100.1, its `rust-version` 1.100; `cargo audit`
-finding no advisory in Cargo.lock; both suites, and forty command
-lines byte for byte, over JayOS's own build of the program, before the three
-changes named at the top; a mutation of each of forty-one things the checks
-exist to catch, of which every one changing what the program does was
-caught; and, over the three changes, a mutation of each of twelve more, every
-one caught: the certificate compared with the pin, the client certificate,
-the handshake's signature, a fingerprint read in either case, a malformed
-one refused, the fingerprint a `prepare-upload` claims, the scheme an
-announcement is answered by, an `https` address refused where no pin was
-given, a mismatch said as itself, the proxy ignored, the group the UDP
-answer goes to, and a daemon passing over its own answer; and, over the six
-after them, a mutation of each of twelve more, every one caught: X25519
-offered alone, a file's upload taken without its claim, the bytes offered
-summed plainly and only the prompt's sum put back, the log's helper and
-its call each given the whole target again, the answers to announcements
-unbounded, the temporary opened through a link, made without its mode and
-made without the removal before it, and the release workflow's check given
-a token that can write, and the workflow put back as one job; and, over the
-six after those, a mutation of each of thirty more, every one caught, two
-only once their test was made stronger: for the PIN file, its mode, owner
-and link checks dropped, O_NONBLOCK dropped, the file ignored, and `--pin`
-taken beside it; for the runtime directory, its mode, owner and link checks
-dropped, the check left out of `cancel` and out of the daemon, and the 0700
-left out of `paths` and out of `store`; for the comparisons, `==` for an
-upload's token, for its session -- unseen until the secrets the timing test
-guesses at were made sixteen times longer -- and for a cancel's session,
-`&&` between the two, a length that differs answered at once, a guess
-compared over its own length, and the address left unasked; a file id named
-twice let through; the close-on-exec flag dropped, and each socket made
-around the helper that sets it; and for the generator, the clock in its
-place, the old reading of /dev/urandom, the failure of a session's token --
-unseen until the test could fail one call of several -- of its id and of a
-download's session swallowed, and a failed call taken as a filled buffer.
-Thirty runs of the unit tests, and fifteen of the timing test beside six
-busy loops on four cores, failed none. ShellCheck was clean over every
+and tested with Rust 1.100.1, its `rust-version` 1.100; `cargo audit` finding
+no advisory in Cargo.lock; both suites, and forty command lines byte for byte,
+over JayOS's own build of the program, before the three changes named at the
+top; a mutation of each of forty-one things the checks exist to catch, of
+which every one changing what the program does was caught; and, over the three
+changes, a mutation of each of twelve more, every one caught: the certificate
+compared with the pin, the client certificate, the handshake's signature, a
+fingerprint read in either case, a malformed one refused, the fingerprint a
+`prepare-upload` claims, the scheme an announcement is answered by, an `https`
+address refused where no pin was given, a mismatch said as itself, the proxy
+ignored, the group the UDP answer goes to, and a daemon passing over its own
+answer; and, over the six after them, a mutation of each of twelve more, every
+one caught: X25519 offered alone, a file's upload taken without its claim, the
+bytes offered summed plainly and only the prompt's sum put back, the log's
+helper and its call each given the whole target again, the answers to
+announcements unbounded, the temporary opened through a link, made without its
+mode and made without the removal before it, and the release workflow's check
+given a token that can write, and the workflow put back as one job; and, over
+the six after those, a mutation of each of thirty more, every one caught, two
+only once their test was made stronger: for the PIN file, its mode, owner and
+link checks dropped, O_NONBLOCK dropped, the file ignored, and `--pin` taken
+beside it; for the runtime directory, its mode, owner and link checks dropped,
+the check left out of `cancel` and out of the daemon, and the 0700 left out of
+`paths` and out of `store`; for the comparisons, `==` for an upload's token,
+for its session -- unseen until the secrets the timing test guesses at were
+made sixteen times longer -- and for a cancel's session, `&&` between the two,
+a length that differs answered at once, a guess compared over its own length,
+and the address left unasked; a file id named twice let through; the
+close-on-exec flag dropped, and each socket made around the helper that sets
+it; and for the generator, the clock in its place, the old reading of
+/dev/urandom, the failure of a session's token -- unseen until the test could
+fail one call of several -- of its id and of a download's session swallowed,
+and a failed call taken as a filled buffer; and, over the change after those,
+which makes a directory of this account's own 0700 where it refused it before
+and holds each file in the directory to being this account's own, a mutation
+of each of twenty-two more, every one caught, two only by what the refusal
+says: the directory left as it was, closed without a word, followed through a
+link from both halves of the check or from the descriptor's alone, closed
+where another account owns it, and closed only where others may write it; the
+name's own test for a link dropped, and for a directory, which the
+descriptor's half refuses all the same and the refusal's words alone tell
+apart; a file's link followed, another account's file read, a FIFO waited on,
+what is not a regular file read, a file passed over without a word, and each
+of the eight reads put back as it was -- status's three, share.json's, the
+decision, send's peers.json, cancel's session and share's port.json -- and the
+contract's generator left untaught; and the check left out of `cancel`, out of
+the daemon and the 0700 out of `paths`, run again under the new rule, still
+caught. Thirty runs of the unit tests, and fifteen of the timing test beside
+six busy loops on four cores, failed none. ShellCheck was clean over every
 script before the three changes, and has not been run since: it is not
-installed where the later changes, these last six among them, were made, so
+installed where the later changes, these last among them, were made, so
 `tools/check.sh` ends on that step not exercised, exit 2, every other step
 passing.
 
