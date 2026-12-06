@@ -89,7 +89,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -3387,6 +3387,28 @@ fn cancel_session(agent: &ureq::Agent, base: &str, session_id: &str) -> Result<(
 
 // ── discovery ────────────────────────────────────────────────────────────────
 
+/// An IPv4 socket of `kind`, made close-on-exec, for the two that have to be
+/// made through libc: the multicast group's, whose options go between
+/// socket() and bind(), and `port-free`'s, bound with SO_REUSEADDR.
+///
+/// SOCK_CLOEXEC, as std makes every socket and file it opens. Nothing here
+/// execs today, but a socket made without it would pass into whatever a
+/// later version, or a library it links, starts: the group's, bound to 53317
+/// beside the LocalSend app, would be held by that program after the daemon
+/// had gone, and its datagrams read there. In the call that makes the
+/// socket, not an fcntl after it, which would leave a moment in which an exec
+/// on another thread takes it anyway.
+fn inet_socket(kind: libc::c_int, protocol: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: a plain socket(2) call, with no pointer passed.
+    let raw = unsafe { libc::socket(libc::AF_INET, kind | libc::SOCK_CLOEXEC, protocol) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a descriptor socket(2) has just made, and nothing else
+    // holds it: OwnedFd closes it on every path out of the caller.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
 /// A UDP socket for the announcement group.
 ///
 /// SO_REUSEPORT is what lets the LocalSend app and this hold 53317 at the same
@@ -3399,16 +3421,15 @@ fn multicast_socket(bind: bool) -> io::Result<UdpSocket> {
         return Ok(socket);
     }
 
-    // SAFETY: the options have to be set between socket() and bind(), which
-    // std's UdpSocket::bind does in one step, so the fd is made here. It is
-    // handed to OwnedFd immediately, which closes it on every error path.
-    unsafe {
-        let raw = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let owned = OwnedFd::from_raw_fd(raw);
+    // The options have to be set between socket() and bind(), which std's
+    // UdpSocket::bind does in one step, so the socket is made here, owned
+    // from the start, which closes it on every error path.
+    let owned = inet_socket(libc::SOCK_DGRAM, libc::IPPROTO_UDP)?;
+    let raw = owned.as_raw_fd();
 
+    // SAFETY: every pointer passed below is to a value that outlives its
+    // call, of the size the call is told.
+    unsafe {
         let one: libc::c_int = 1;
         setsockopt(&owned, libc::SOL_SOCKET, libc::SO_REUSEADDR, &one)?;
         // Best effort: an old kernel without it still works, just not
@@ -3449,7 +3470,6 @@ unsafe fn setsockopt<T>(
     name: libc::c_int,
     value: &T,
 ) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     // SAFETY: value outlives the call and its size is what setsockopt is told.
     let result = unsafe {
         libc::setsockopt(
@@ -5050,28 +5070,22 @@ fn cmd_port_free(program: &str, rest: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
+    // The socket, bound, is dropped with the answer: `_` binds nothing.
     match reuseaddr_bind(port) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
 }
 
-/// Bind with SO_REUSEADDR and drop it again.
+/// Bind with SO_REUSEADDR, and hand the bound socket back to be dropped.
 ///
 /// std's TcpListener::bind does not set SO_REUSEADDR on Linux, so this goes
-/// through libc for the one option that matters. The listener is closed as
+/// through libc for the one option that matters. The caller closes it as
 /// soon as the answer is known -- holding it would make the port unavailable
-/// to the daemon this is being asked on behalf of.
-fn reuseaddr_bind(port: u16) -> std::io::Result<()> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
-    // SAFETY: a plain socket(2) call; the fd is immediately wrapped in an
-    // OwnedFd so it is closed on every path out of this function.
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+/// to the daemon this is being asked on behalf of -- and it is handed back,
+/// rather than closed here, so that a test can ask what it was made as.
+fn reuseaddr_bind(port: u16) -> std::io::Result<OwnedFd> {
+    let owned = inet_socket(libc::SOCK_STREAM, 0)?;
 
     let on: libc::c_int = 1;
     // SAFETY: `on` outlives the call and its size is passed correctly.
@@ -5105,7 +5119,7 @@ fn reuseaddr_bind(port: u16) -> std::io::Result<()> {
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(())
+    Ok(owned)
 }
 
 #[cfg(test)]
@@ -6257,6 +6271,19 @@ mod tests {
     }
 
     // ── odds and ends ────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_sockets_made_through_libc_are_closed_across_an_exec() {
+        let closed_on_exec = |fd: &OwnedFd| {
+            // SAFETY: F_GETFD over a descriptor this test owns, with no pointer.
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+            flags >= 0 && flags & libc::FD_CLOEXEC != 0
+        };
+        let udp = inet_socket(libc::SOCK_DGRAM, libc::IPPROTO_UDP).expect("a UDP socket");
+        assert!(closed_on_exec(&udp), "the multicast group's kind");
+        let bound = reuseaddr_bind(0).expect("a port of the kernel's choosing");
+        assert!(closed_on_exec(&bound), "and port-free's, bound");
+    }
 
     #[test]
     fn the_fingerprint_is_stable_across_calls() {

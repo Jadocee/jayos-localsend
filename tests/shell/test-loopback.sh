@@ -24,7 +24,8 @@
 # `share`, the page, `prepare-download`, a download and `unshare`, against the
 # daemon serving them, beta's debug log read for what it names; curl as a
 # sender, offering sizes that would make the prompt small, uploading one
-# file twice and naming one file twice; an announcement neither daemon can register with, from a
+# file twice and naming one file twice; every socket a daemon holds, closed
+# across an exec; an announcement neither daemon can register with, from a
 # stand-in listening on the group's own address, which their answers reach
 # only if they are sent to the group; and a burst of three hundred
 # announcements, over which alpha's threads are counted. What each prints,
@@ -320,6 +321,23 @@ else
     bad "the two daemons did not find each other: $(cat "$A/peers.json" "$B/peers.json" 2>&1 | head -c 600)"
 fi
 check "peers.json's keys are peers-keys.txt's" "$(listed "$CONTRACT/peers-keys.txt")" "$(keys_of "$A/peers.json")"
+
+# Every socket a daemon holds is closed across an exec: O_CLOEXEC, 02000000
+# in the octal flags /proc gives each descriptor. The group's socket is made
+# through libc, where std makes the rest with it.
+sockets_open_across_exec() { # sockets_open_across_exec <pid>: "N|fd:flags ..." of its sockets
+    local fd flags n=0 open=""
+    for fd in /proc/"$1"/fd/*; do
+        [[ "$(readlink "$fd" 2>/dev/null)" == socket:* ]] || continue
+        n=$((n + 1))
+        flags=$(sed -n 's/^flags:[[:space:]]*//p' "/proc/$1/fdinfo/${fd##*/}" 2>/dev/null)
+        (( 8#${flags:-0} & 8#2000000 )) || open+="${fd##*/}:${flags:-?} "
+    done
+    printf '%s|%s' "$n" "$open"
+}
+HELD=$(sockets_open_across_exec "${PID_OF[alpha]}")
+check "every socket alpha holds, its listener and the group's among them, is closed across an exec" \
+    "yes|" "$( (( ${HELD%%|*} >= 3 )) && echo yes || echo "no, ${HELD%%|*} sockets")|${HELD#*|}"
 jq --arg f "$FB" '.peers[] | select(.fingerprint == $f)' "$A/peers.json" > "$WORK/beta-seen" 2>/dev/null
 check "and a peer's keys are peer-keys.txt's, in its order" "$(listed "$CONTRACT/peer-keys.txt")" "$(keys_of "$WORK/beta-seen")"
 check "beta, as alpha has it: its name, the network's address, its own port, plain http, a desktop" \
