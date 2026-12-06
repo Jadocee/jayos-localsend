@@ -220,6 +220,20 @@ if hold listen; then
     check "and status never prints the PIN, nor where the file is" "0|0|0" \
         "$ST|$(grep -c 97531 "$WORK/out")|$(grep -cF "$WORK" "$WORK/out")"
 
+    # The PIN from a file of this account's own, where argv, which every
+    # account can read, does not carry it.
+    printf '86420\n' > "$WORK/pin"
+    chmod 600 "$WORK/pin"
+    ST=$(run share "$WORK/note.txt" --pin-file "$WORK/pin")
+    check "share --pin-file: exit 0, asking a PIN" "0|true" "$ST|$(jq -c .pin "$WORK/out")"
+    check "the file's line, its line break left behind, is the PIN share.json keeps" "86420" \
+        "$(jq -r .pin "$LS_RUN/share.json" 2>/dev/null)"
+    chmod 644 "$WORK/pin"
+    ST=$(run share "$WORK/note.txt" --pin-file "$WORK/pin")
+    check "a PIN file other accounts can read: exit 1, saying so, and the share before it stands" \
+        "1|1|86420" \
+        "$ST|$(jq -r .error "$WORK/out" | grep -c 'is open to other accounts (mode 0644)')|$(jq -r .pin "$LS_RUN/share.json" 2>/dev/null)"
+
     # The PIN a share asks for where it names none of its own: the receiving
     # PIN, from LOCALSEND_PIN or else the settings' localsendPin.
     run share "$WORK/note.txt" >/dev/null
@@ -261,6 +275,31 @@ ST=$(run send phone "$WORK/note.txt")
 check "send to a peer never discovered: exit 1, saying to discover" \
     "1|no peer matching 'phone'. Run \`jayos-localsend discover\`" "$ST|$(jq -r .error "$WORK/out")"
 check "having written no state" "absent" "$([[ -e "$LS_RUN/state.json" ]] && echo present || echo absent)"
+
+# A PIN file is read before anything else is, and held to being this
+# account's own: a file other accounts could read is the argv it stands in
+# for, and one they could write, or one of theirs, a PIN they chose.
+printf '1234\n' > "$WORK/pin-send"
+chmod 640 "$WORK/pin-send"
+ST=$(run send phone "$WORK/note.txt" --pin-file "$WORK/pin-send")
+check "send --pin-file over a file its group can read: exit 1, saying so, before any peer is looked for" \
+    "1|the PIN file $WORK/pin-send is open to other accounts (mode 0640), so its PIN was not used: \`chmod 600 $WORK/pin-send\` keeps it to this account|absent" \
+    "$ST|$(jq -r .error "$WORK/out")|$([[ -e "$LS_RUN/state.json" ]] && echo present || echo absent)"
+chmod 600 "$WORK/pin-send"
+ln -s "$WORK/pin-send" "$WORK/pin-link"
+ST=$(run send phone "$WORK/note.txt" --pin-file "$WORK/pin-link")
+check "one reached through a link at its name: refused, though the file it leads to is fine" "1|1" \
+    "$ST|$(jq -r .error "$WORK/out" | grep -c "^the PIN file $WORK/pin-link is a link")"
+if chown 65534 "$WORK/pin-send" 2>/dev/null && [[ "$(stat -c %u "$WORK/pin-send")" != "$(id -u)" ]]; then
+    ST=$(run send phone "$WORK/note.txt" --pin-file "$WORK/pin-send")
+    check "and one of another account's: refused, naming its owner" "1|1" \
+        "$ST|$(jq -r .error "$WORK/out" | grep -c "belongs to uid 65534, not to this account")"
+else
+    skip "a PIN file of another account's not exercised: this account cannot give one away"
+fi
+ST=$(run send phone "$WORK/note.txt" --pin-file "$WORK/no-such-pin")
+check "and a PIN file that is not there: refused, naming it" "1|1" \
+    "$ST|$(jq -r .error "$WORK/out" | grep -c "^could not read the PIN file $WORK/no-such-pin")"
 
 printf '{"peers":[{"alias":"phone","fingerprint":"f1","address":"drop.example","port":53317,"protocol":"http"}],"updated":1}\n' \
     > "$LS_RUN/peers.json"
@@ -432,8 +471,8 @@ cancel --force|force|[]
 unshare --all|all|[]
 daemon --intervall 30|intervall|["--interval","--stale","--no-scan"]
 discover --timeoutt 1|timeoutt|["--timeout","--no-scan"]
-send phone note.txt --cheksum|cheksum|["--pin","--checksum"]
-share note.txt --chekcsum|chekcsum|["--pin","--minutes","--checksum"]
+send phone note.txt --cheksum|cheksum|["--pin","--pin-file","--checksum"]
+share note.txt --chekcsum|chekcsum|["--pin","--pin-file","--minutes","--checksum"]
 CASES
 check "the daemon refused before binding anything: no port.json" "absent" \
     "$([[ -e "$LS_RUN/port.json" ]] && echo present || echo absent)"
@@ -445,17 +484,22 @@ while IFS='|' read -r args message; do
     check "${args:-send}: exit 1, saying $message" "1|false|$message" \
         "$ST|$(jq -r .ok "$WORK/out")|$(jq -r .error "$WORK/out")"
 done <<'CASES'
-send|usage: jayos-localsend send <peer> <file>... [--pin N] [--checksum]
-send phone|usage: jayos-localsend send <peer> <file>... [--pin N] [--checksum]
+send|usage: jayos-localsend send <peer> <file>... [--pin N | --pin-file PATH] [--checksum]
+send phone|usage: jayos-localsend send <peer> <file>... [--pin N | --pin-file PATH] [--checksum]
 send phone note.txt --pin|--pin expects a number, as `--pin 1234` or `--pin=1234`
 send phone note.txt --pin --checksum|--pin expects a number, as `--pin 1234` or `--pin=1234`
 send phone note.txt --checksum=yes|--checksum takes no value
+send phone note.txt --pin-file|--pin-file expects the path of a file holding the PIN, as `--pin-file PATH`
+send phone note.txt --pin-file=|--pin-file expects the path of a file holding the PIN, as `--pin-file PATH`
+send phone note.txt --pin 1 --pin-file pin|--pin and --pin-file both give the PIN: give one of them
 daemon --no-scan=1|--no-scan takes no value
 discover --no-scan=yes|--no-scan takes no value
-share|usage: jayos-localsend share <file>... [--pin N] [--minutes M] [--checksum]
+share|usage: jayos-localsend share <file>... [--pin N | --pin-file PATH] [--minutes M] [--checksum]
 share note.txt --minutes 0|--minutes takes a whole number from 1 to 1440
 share note.txt --minutes 1441|--minutes takes a whole number from 1 to 1440
 share note.txt --pin|--pin expects a value, as `--pin 30`
+share note.txt --pin-file --checksum|--pin-file expects the path of a file holding the PIN, as `--pin-file PATH`
+share note.txt --pin-file pin --pin=|--pin and --pin-file both give the PIN: give one of them
 CASES
 check "and still nothing bound: no port.json" "absent" "$([[ -e "$LS_RUN/port.json" ]] && echo present || echo absent)"
 

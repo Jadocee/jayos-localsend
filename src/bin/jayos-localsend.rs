@@ -7,14 +7,18 @@
 //!
 //!     jayos-localsend daemon              discovery + HTTP server (the normal mode)
 //!     jayos-localsend discover [-t N]     one-shot peer scan, as JSON
-//!     jayos-localsend send <peer> <file>...
+//!     jayos-localsend send <peer> <file>... [--pin N | --pin-file PATH] [--checksum]
 //!     jayos-localsend cancel              abort the session in progress
 //!     jayos-localsend status              current state, as JSON
-//!     jayos-localsend share [--pin N] [--minutes M] [--checksum] <file>...
+//!     jayos-localsend share [--pin N | --pin-file PATH] [--minutes M] [--checksum] <file>...
 //!                                         offer files to a browser (spec 5)
 //!     jayos-localsend unshare             stop offering them
 //!     jayos-localsend port-free [PORT]    whether the port can be bound, as
 //!                                         the exit status alone
+//!
+//! `--pin N` puts the PIN in argv, which every account on the machine can
+//! read while the command runs; `--pin-file PATH` reads it from a file of the
+//! caller's own instead (`read_pin_file`).
 //!
 //! State for the shell is written to $XDG_RUNTIME_DIR/quickshell/localsend/:
 //!     peers.json     discovered peers
@@ -3746,6 +3750,12 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
         Ok(o) => o,
         Err(e) => return e.report(program, SEND_FLAGS),
     };
+    // Read before anything else is, so a PIN file that is refused leaves no
+    // trace of a transfer.
+    let pin = match given_pin(opts.pin, opts.pin_file.as_deref()) {
+        Ok(pin) => pin,
+        Err(e) => return emit::failure(e),
+    };
 
     let stored: Value =
         store::read_json(cfg().peers_file()).unwrap_or_else(|| json!({"peers": []}));
@@ -3855,7 +3865,7 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
         Err(e) => return emit::failure(format!("could not build the request: {e}")),
     };
 
-    let session = match prepare_upload(&prepare, &target.base, &body, opts.pin.as_deref()) {
+    let session = match prepare_upload(&prepare, &target.base, &body, pin.as_deref()) {
         Ok(Some(session)) => session,
         Ok(None) => {
             set_state(json!({ "state": "sent", "peer": alias, "total": 0 }));
@@ -4094,6 +4104,10 @@ fn cmd_share(program: &str, argv: &[String]) -> ExitCode {
         Ok(o) => o,
         Err(e) => return e.report(program, SHARE_FLAGS),
     };
+    let pin = match given_pin(opts.pin, opts.pin_file.as_deref()) {
+        Ok(pin) => pin,
+        Err(e) => return emit::failure(e),
+    };
 
     // The daemon serves the share, so one that is not running would leave an
     // address that answers nothing. The port file can outlive the daemon, so
@@ -4155,7 +4169,7 @@ fn cmd_share(program: &str, argv: &[String]) -> ExitCode {
         id: uuid4(),
         files,
         paths,
-        pin: opts.pin.unwrap_or_default(),
+        pin: pin.unwrap_or_default(),
         expires: now_secs() + (opts.minutes * 60) as i64,
     };
     if let Err(e) = store::write_json(cfg().share_file(), &share) {
@@ -4477,13 +4491,28 @@ fn seconds(value: Option<String>, default: f64) -> Duration {
 struct SendArgs {
     peer: String,
     files: Vec<String>,
+    /// `--pin`'s PIN. In argv, which every account on the machine can read
+    /// for as long as the command runs, through /proc/<pid>/cmdline and so
+    /// `ps`: kept for a person at a terminal, and `pin_file` is the way that
+    /// shows it to nobody else.
     pin: Option<String>,
+    /// `--pin-file`'s path, as given: the PIN is read from it by
+    /// `read_pin_file`, once the arguments are known to be whole.
+    pin_file: Option<String>,
     checksum: bool,
 }
 
 /// What `send` accepts, without the dashes, and which of them take a value.
-const SEND_FLAGS: &[&str] = &["pin", "checksum"];
-const SEND_VALUED: &[&str] = &["pin"];
+const SEND_FLAGS: &[&str] = &["pin", "pin-file", "checksum"];
+const SEND_VALUED: &[&str] = &["pin", "pin-file"];
+
+/// What `--pin-file` with no path after it is told, by `send` and `share`.
+const PIN_FILE_EXPECTED: &str =
+    "--pin-file expects the path of a file holding the PIN, as `--pin-file PATH`";
+
+/// What `--pin` beside `--pin-file` is told: two PINs, and no saying which
+/// was meant.
+const ONE_PIN: &str = "--pin and --pin-file both give the PIN: give one of them";
 
 impl SendArgs {
     fn parse(argv: &[String]) -> Result<SendArgs, ArgError> {
@@ -4493,6 +4522,7 @@ impl SendArgs {
 
         let mut positional: Vec<String> = Vec::new();
         let mut pin = None;
+        let mut pin_file = None;
         let mut checksum = false;
 
         let mut index = 0;
@@ -4526,8 +4556,23 @@ impl SendArgs {
                 other if other.starts_with("--pin=") => {
                     pin = Some(other["--pin=".len()..].to_string());
                 }
+                // A flag is no path either, and an empty one names no file.
+                "--pin-file" => match argv.get(index + 1) {
+                    Some(value) if !value.starts_with("--") && !value.is_empty() => {
+                        pin_file = Some(value.clone());
+                        index += 1;
+                    }
+                    _ => return Err(ArgError::Usage(PIN_FILE_EXPECTED.into())),
+                },
+                other if other.starts_with("--pin-file=") => {
+                    let value = &other["--pin-file=".len()..];
+                    if value.is_empty() {
+                        return Err(ArgError::Usage(PIN_FILE_EXPECTED.into()));
+                    }
+                    pin_file = Some(value.to_string());
+                }
                 // Unreachable today -- check_options has refused every name
-                // this verb does not know, and the two it does know are
+                // this verb does not know, and the three it does know are
                 // matched above. Kept as a refusal rather than a comment
                 // because the catch-all below is exactly what made
                 // "--cheksum" a filename, and a fifth option added without a
@@ -4542,23 +4587,36 @@ impl SendArgs {
 
         if positional.len() < 2 {
             return Err(ArgError::Usage(
-                "usage: jayos-localsend send <peer> <file>... [--pin N] [--checksum]".into(),
+                "usage: jayos-localsend send <peer> <file>... [--pin N | --pin-file PATH] [--checksum]"
+                    .into(),
             ));
         }
-        Ok(SendArgs { peer: positional[0].clone(), files: positional[1..].to_vec(), pin, checksum })
+        if pin.is_some() && pin_file.is_some() {
+            return Err(ArgError::Usage(ONE_PIN.into()));
+        }
+        Ok(SendArgs {
+            peer: positional[0].clone(),
+            files: positional[1..].to_vec(),
+            pin,
+            pin_file,
+            checksum,
+        })
     }
 }
 
 #[derive(Debug, PartialEq)]
 struct ShareArgs {
     files: Vec<String>,
+    /// `--pin`'s PIN, in argv as `send`'s is, and `pin_file` the way that
+    /// is not.
     pin: Option<String>,
+    pin_file: Option<String>,
     minutes: u64,
     checksum: bool,
 }
 
-const SHARE_FLAGS: &[&str] = &["pin", "minutes", "checksum"];
-const SHARE_VALUED: &[&str] = &["pin", "minutes"];
+const SHARE_FLAGS: &[&str] = &["pin", "pin-file", "minutes", "checksum"];
+const SHARE_VALUED: &[&str] = &["pin", "pin-file", "minutes"];
 
 impl ShareArgs {
     fn parse(argv: &[String]) -> Result<ShareArgs, ArgError> {
@@ -4566,6 +4624,10 @@ impl ShareArgs {
 
         let mut files = Vec::new();
         let mut pin = None;
+        // Given at all: an empty `--pin` is a share with no PIN of its own,
+        // and beside `--pin-file` still a second answer to one question.
+        let mut pin_given = false;
+        let mut pin_file = None;
         let mut minutes = SHARE_MINUTES_DEFAULT;
         let mut checksum = false;
 
@@ -4573,25 +4635,34 @@ impl ShareArgs {
         while index < argv.len() {
             let arg = argv[index].as_str();
             // `--pin 1234` and `--pin=1234` alike, and a flag never taken as
-            // the value, as `send` learnt.
-            let mut value_of = |name: &str| -> Result<Option<String>, ArgError> {
+            // the value, as `send` learnt. `missing` is what a name with no
+            // value after it is told.
+            let mut value_of = |name: &str, missing: &str| -> Result<Option<String>, ArgError> {
                 if arg == name {
                     match argv.get(index + 1) {
                         Some(value) if !value.starts_with("--") => {
                             index += 1;
                             Ok(Some(value.clone()))
                         }
-                        _ => {
-                            Err(ArgError::Usage(format!("{name} expects a value, as `{name} 30`")))
-                        }
+                        _ => Err(ArgError::Usage(missing.to_string())),
                     }
                 } else {
                     Ok(arg.strip_prefix(&format!("{name}=")).map(str::to_string))
                 }
             };
-            if let Some(value) = value_of("--pin")? {
+            if let Some(value) = value_of("--pin", "--pin expects a value, as `--pin 30`")? {
+                pin_given = true;
                 pin = Some(value).filter(|p| !p.is_empty());
-            } else if let Some(value) = value_of("--minutes")? {
+            } else if let Some(value) = value_of("--pin-file", PIN_FILE_EXPECTED)? {
+                // An empty path names no file, where an empty `--pin` is a
+                // share with no PIN of its own.
+                if value.is_empty() {
+                    return Err(ArgError::Usage(PIN_FILE_EXPECTED.into()));
+                }
+                pin_file = Some(value);
+            } else if let Some(value) =
+                value_of("--minutes", "--minutes expects a value, as `--minutes 30`")?
+            {
                 minutes = match value.parse::<u64>() {
                     Ok(m) if (1..=SHARE_MINUTES_MAX).contains(&m) => m,
                     _ => {
@@ -4613,12 +4684,112 @@ impl ShareArgs {
 
         if files.is_empty() {
             return Err(ArgError::Usage(
-                "usage: jayos-localsend share <file>... [--pin N] [--minutes M] [--checksum]"
+                "usage: jayos-localsend share <file>... [--pin N | --pin-file PATH] [--minutes M] \
+                 [--checksum]"
                     .into(),
             ));
         }
-        Ok(ShareArgs { files, pin, minutes, checksum })
+        if pin_given && pin_file.is_some() {
+            return Err(ArgError::Usage(ONE_PIN.into()));
+        }
+        Ok(ShareArgs { files, pin, pin_file, minutes, checksum })
     }
+}
+
+/// The most a PIN file may hold, a line break included: far past any PIN a
+/// person types into a phone, and a bound on what a path given by mistake
+/// can have read into memory.
+const PIN_FILE_MAX: u64 = 256;
+
+/// The PIN `--pin` gave, or else the one in the file `--pin-file` names.
+///
+/// The parsers have refused both at once, so at most one is here.
+fn given_pin(pin: Option<String>, pin_file: Option<&str>) -> Result<Option<String>, String> {
+    match pin_file {
+        Some(path) => read_pin_file(&expanduser(path)).map(Some),
+        None => Ok(pin),
+    }
+}
+
+/// The PIN in `path`: its one line, without the line break that ends it.
+///
+/// WHY A FILE. `--pin N` puts the PIN in argv, and argv is every account's to
+/// read while the command runs -- /proc/<pid>/cmdline is world-readable, which
+/// is how `ps` shows it. A share's PIN is what keeps its files from anybody
+/// else on the network, and a send's is the receiver's, so either is worth
+/// keeping from the machine's other accounts too. The environment would hide
+/// it as well, but the one variable this program reads for a PIN,
+/// LOCALSEND_PIN, is the PIN receiving asks of senders: read by `send`, it
+/// would go to every peer sent to.
+///
+/// WHY HELD TO THESE. A file of another account's would be a PIN somebody
+/// else chose: for a share, the PIN that opens it to them. One other accounts
+/// can read or write is the argv it replaces, or that choice again. So the
+/// file has to be a regular one, reached through no link at its own name,
+/// owned by the effective uid and closed to its group and to others -- 0600
+/// or less, as ssh holds a private key. A FIFO is refused as it is opened,
+/// without waiting for a writer, as a device is, and the file is read to the
+/// bound above, as text, and as one line: a file of several is not a PIN
+/// file, whatever its first line holds.
+fn read_pin_file(path: &Path) -> Result<String, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let shown = path.display();
+
+    // O_NOFOLLOW refuses a link at the file's own name; O_NONBLOCK opens a
+    // FIFO at once rather than waiting for something to write to it, and it
+    // is then refused as no regular file. std opens with O_CLOEXEC already.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => format!(
+                "the PIN file {shown} is a link, and a PIN is read only from a file of this \
+                 account's own, never through a link"
+            ),
+            _ => format!("could not read the PIN file {shown}: {e}"),
+        })?;
+    // Asked of the file opened, not of the path, which could be swapped
+    // between the two.
+    let meta = file.metadata().map_err(|e| format!("could not read the PIN file {shown}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("the PIN file {shown} is not a file"));
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(format!(
+            "the PIN file {shown} belongs to uid {}, not to this account, so its PIN was not used",
+            meta.uid()
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(format!(
+            "the PIN file {shown} is open to other accounts (mode {:04o}), so its PIN was not \
+             used: `chmod 600 {shown}` keeps it to this account",
+            meta.mode() & 0o7777
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    file.take(PIN_FILE_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("could not read the PIN file {shown}: {e}"))?;
+    if bytes.len() as u64 > PIN_FILE_MAX {
+        return Err(format!("the PIN file {shown} holds more than {PIN_FILE_MAX} bytes"));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| format!("the PIN file {shown} is not text"))?;
+    let line = text.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t)).unwrap_or(&text);
+    if line.is_empty() {
+        return Err(format!("the PIN file {shown} holds no PIN"));
+    }
+    if line.chars().any(char::is_control) {
+        return Err(format!(
+            "the PIN file {shown} holds more than one line, or a control character, so it was not \
+             read as a PIN"
+        ));
+    }
+    Ok(line.to_string())
 }
 
 /// The value of `--name value`, `--name=value` or `-t value`.
@@ -5598,6 +5769,119 @@ mod tests {
     }
 
     #[test]
+    fn a_pin_file_is_named_by_its_path_and_never_beside_a_pin() {
+        // Both spellings, for both verbs, and the PIN itself nowhere in argv.
+        let sent =
+            SendArgs::parse(&args(&["phone", "a.txt", "--pin-file", "~/pin"])).expect("parses");
+        assert_eq!((sent.pin, sent.pin_file.as_deref()), (None, Some("~/pin")));
+        let joined =
+            SendArgs::parse(&args(&["--pin-file=/run/pin", "phone", "a.txt"])).expect("parses");
+        assert_eq!((joined.peer.as_str(), joined.pin_file.as_deref()), ("phone", Some("/run/pin")));
+        let shared = ShareArgs::parse(&args(&["a.txt", "--pin-file", "p"])).expect("parses");
+        assert_eq!((shared.pin, shared.pin_file.as_deref()), (None, Some("p")));
+        assert_eq!(
+            ShareArgs::parse(&args(&["--pin-file=p", "a.txt"]))
+                .expect("parses")
+                .pin_file
+                .as_deref(),
+            Some("p")
+        );
+
+        // A path is what it takes: not a flag, not nothing.
+        let expected = ArgError::Usage(PIN_FILE_EXPECTED.into());
+        for argv in [
+            &["phone", "f", "--pin-file"][..],
+            &["phone", "f", "--pin-file", "--checksum"],
+            &["phone", "f", "--pin-file="],
+            &["phone", "f", "--pin-file", ""],
+        ] {
+            assert_eq!(SendArgs::parse(&args(argv)).unwrap_err(), expected, "send {argv:?}");
+        }
+        for argv in
+            [&["f", "--pin-file"][..], &["f", "--pin-file", "--checksum"], &["f", "--pin-file="]]
+        {
+            assert_eq!(ShareArgs::parse(&args(argv)).unwrap_err(), expected, "share {argv:?}");
+        }
+
+        // Two PINs are refused, in either order, an empty --pin among them.
+        let one = ArgError::Usage(ONE_PIN.into());
+        for argv in [
+            &["phone", "f", "--pin", "1", "--pin-file", "p"][..],
+            &["--pin-file=p", "phone", "f", "--pin=1"],
+            &["phone", "f", "--pin=", "--pin-file", "p"],
+        ] {
+            assert_eq!(SendArgs::parse(&args(argv)).unwrap_err(), one, "send {argv:?}");
+        }
+        for argv in [&["f", "--pin", "1", "--pin-file", "p"][..], &["f", "--pin-file=p", "--pin="]]
+        {
+            assert_eq!(ShareArgs::parse(&args(argv)).unwrap_err(), one, "share {argv:?}");
+        }
+    }
+
+    #[test]
+    fn a_pin_is_read_from_a_file_of_this_accounts_own_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("pin-file");
+        let file = |name: &str, bytes: &[u8], mode: u32| {
+            let path = dir.join(name);
+            fs::write(&path, bytes).expect("a PIN file");
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("its mode");
+            path
+        };
+
+        // Its one line, as `echo` and an editor end it, and as `printf` leaves it.
+        assert_eq!(read_pin_file(&file("lf", b"2468\n", 0o600)), Ok("2468".to_string()));
+        assert_eq!(read_pin_file(&file("crlf", b"2468\r\n", 0o600)), Ok("2468".to_string()));
+        assert_eq!(read_pin_file(&file("bare", b"24 68", 0o400)), Ok("24 68".to_string()));
+
+        // Open to anybody else, it is argv again, or another account's choice.
+        for mode in [0o644, 0o640, 0o604, 0o620, 0o602] {
+            let refused = read_pin_file(&file("open", b"2468\n", mode)).unwrap_err();
+            assert!(refused.contains("open to other accounts"), "{mode:o}: {refused}");
+        }
+        // Not a PIN: nothing, several lines, a control character, too much, not text.
+        let long = [b'7'; PIN_FILE_MAX as usize + 1];
+        for (bytes, why) in [
+            (&b""[..], "holds no PIN"),
+            (&b"\n"[..], "holds no PIN"),
+            (&b"2468\n1357\n"[..], "more than one line"),
+            (&b"24\x1b68"[..], "control character"),
+            (&long[..], "more than 256 bytes"),
+            (&b"\xff\xfe"[..], "not text"),
+        ] {
+            let refused = read_pin_file(&file("odd", bytes, 0o600)).unwrap_err();
+            assert!(refused.contains(why), "{bytes:?}: {refused}");
+        }
+
+        // A link at its name is refused, though it leads to a good file.
+        let good = file("good", b"2468\n", 0o600);
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&good, &link).expect("a link");
+        assert!(read_pin_file(&link).unwrap_err().contains("is a link"));
+        assert!(read_pin_file(&dir).unwrap_err().contains("is not a file"), "a directory");
+        assert!(read_pin_file(&dir.join("absent")).unwrap_err().contains("could not read"));
+
+        // A FIFO answers at once, rather than waiting for somebody to write.
+        let fifo = dir.join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("a C path");
+        // SAFETY: `name` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "a FIFO");
+        let (tell, heard) = std::sync::mpsc::channel();
+        thread::spawn(move || tell.send(read_pin_file(&fifo)));
+        let answer = heard.recv_timeout(Duration::from_secs(5)).expect("an answer, not a wait");
+        assert!(answer.unwrap_err().contains("is not a file"));
+
+        // Another account's file: made only where this test may give one away.
+        let theirs = file("theirs", b"2468\n", 0o600);
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let other = unsafe { libc::geteuid() }.wrapping_add(1);
+        if std::os::unix::fs::chown(&theirs, Some(other), None).is_ok() {
+            assert!(read_pin_file(&theirs).unwrap_err().contains("not to this account"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_bare_double_dash_separates_rather_than_becoming_the_peer() {
         // cli.rs has a test asserting this line keeps working. This is the
         // parser that actually reads it, and it was taking "--" as the peer
@@ -5991,6 +6275,7 @@ mod tests {
             ShareArgs {
                 files: vec!["a.txt".into(), "b.txt".into()],
                 pin: Some("1234".into()),
+                pin_file: None,
                 minutes: 5,
                 checksum: false
             }

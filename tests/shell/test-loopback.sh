@@ -17,7 +17,8 @@
 # multicast and register with each other over HTTP; `discover`, as a third
 # device, listing both; `send` from one to the other, refused for a PIN,
 # accepted and declined through the decision file as the island writes it,
-# with a checksum, a file three chunks long, and a name already taken; and
+# with a checksum, a file three chunks long, a name already taken, and the
+# PIN read from a file; and
 # `share`, the page, `prepare-download`, a download and `unshare`, against the
 # daemon serving them, beta's debug log read for what it names; curl as a
 # sender, offering sizes that would make the prompt small and uploading one
@@ -387,11 +388,19 @@ send_to alpha "$FB" accept "$WORK/note.txt" --pin 2468
 check "the same file again: sent, and kept beside the first under the next free name" "0|same" \
     "$(cat "$WORK/send.status")|$(cmp -s "$WORK/note.txt" "$INBOX/note (1).txt" && echo same)"
 
+# The PIN from a file of alpha's own, which no other account can read, where
+# --pin's is in argv for every account to.
+printf '2468\n' > "$WORK/pin"
+chmod 600 "$WORK/pin"
+send_to alpha "$FB" accept "$WORK/note.txt" --pin-file "$WORK/pin"
+check "with --pin-file, a file holding beta's PIN: sent, and kept under the next name again" "0|same" \
+    "$(cat "$WORK/send.status")|$(cmp -s "$WORK/note.txt" "$INBOX/note (2).txt" && echo same)"
+
 send_to alpha "$FB" decline "$WORK/note.txt" --pin 2468
 check "declined: the send exits 1, saying so" '1|{"error":"the peer declined the transfer","ok":false}' \
     "$(cat "$WORK/send.status")|$(cat "$WORK/send.out")"
 check "beta's state says declined, from alpha" "declined|alpha" "$(jq -r '[.state, .peer] | join("|")' "$B/state.json" 2>/dev/null)"
-check "and nothing more is in its inbox" "big.bin|note (1).txt|note.txt" "$(cd "$INBOX" && ls | paste -sd'|' -)"
+check "and nothing more is in its inbox" "big.bin|note (1).txt|note (2).txt|note.txt" "$(cd "$INBOX" && ls | paste -sd'|' -)"
 
 send_to beta "$FA" accept "$WORK/note.txt"
 check "from beta to alpha, which asks no PIN: sent, into alpha's LOCALSEND_DIR" \
