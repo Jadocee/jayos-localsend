@@ -20,6 +20,10 @@ tests/shell's suites.
                                      the datagrams that reach GROUP:PORT for
                                      SECONDS, or until every EXPECTED
                                      fingerprint has answered
+    python3 -I net.py flood GROUP PORT COUNT TARGET
+                                     announce COUNT devices to GROUP:PORT at
+                                     once, each its own fingerprint, all
+                                     naming TARGET as their HTTP port
 
 Exit 0 when done, 1 when the kernel refused, with its reason on stderr.
 
@@ -47,6 +51,13 @@ grants every file offered, takes every upload, and writes down what came,
 with none of the checks a real receiver makes. The standard library's HTTP
 server is enough for that, and HTTP/1.0, its default, closes each connection
 after its answer.
+
+WHY A FLOOD. An announcement asks to be answered, and each answer is a
+thread of the daemon's registering with the announcer; what a suite asks is
+how many such threads a burst of announcements gets. TARGET is a port that
+listens and never accepts, so each register waits out its timeout, as one
+to an address that never answers does, and the threads are all there to be
+counted at once.
 
 WHY AN ANNOUNCER THAT LISTENS ON THE GROUP'S ADDRESS. A device that cannot
 be registered with is answered by a datagram, and what a suite asks is where
@@ -210,6 +221,24 @@ def announce(group, port, fingerprint, seconds, expected):
             waiting.discard(answer.get("fingerprint"))
 
 
+def flood(group, port, count, target):
+    sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+    for n in range(count):
+        message = {
+            "alias": f"flood-{n}",
+            "version": "2.1",
+            "deviceModel": "stand-in",
+            "deviceType": "desktop",
+            "fingerprint": f"flood-{n}",
+            "port": target,
+            "protocol": "http",
+            "download": False,
+            "announce": True,
+        }
+        sender.sendto(json.dumps(message).encode(), (group, port))
+
+
 def main(argv):
     try:
         if argv[1:] == ["loopback"]:
@@ -222,10 +251,13 @@ def main(argv):
             peer(argv[2])
         elif len(argv) >= 6 and argv[1] == "announce" and argv[3].isdigit() and argv[5].isdigit():
             announce(argv[2], int(argv[3]), argv[4], int(argv[5]), argv[6:])
+        elif len(argv) == 6 and argv[1] == "flood" and all(a.isdigit() for a in argv[3:]):
+            flood(argv[2], int(argv[3]), int(argv[4]), int(argv[5]))
         else:
             print(
                 "usage: net.py loopback | listen | hold PORT | peer LOG"
-                " | announce GROUP PORT FINGERPRINT SECONDS [EXPECTED...]",
+                " | announce GROUP PORT FINGERPRINT SECONDS [EXPECTED...]"
+                " | flood GROUP PORT COUNT TARGET",
                 file=sys.stderr,
             )
             return 2

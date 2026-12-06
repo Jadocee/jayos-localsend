@@ -158,6 +158,19 @@ const MAX_CONNECTIONS: usize = 64;
 
 /// The reply to an announcement (spec 3.1), and the legacy subnet probe (3.2).
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How many announcements may be being answered at once.
+///
+/// Each answer is a thread that registers with the announcer, and may wait
+/// REGISTER_TIMEOUT for it -- and an announcement is one unauthenticated
+/// datagram whose source anybody on the network can write. Answered without
+/// a bound, a few thousand of them a second, naming an address that never
+/// answers, held a thread and a socket each, for the reason MAX_CONNECTIONS
+/// gives: the session's memory, and its file descriptors, run out. Past the
+/// bound an announcement goes unanswered; a real device announces again
+/// within seconds, and is heard by its announcement whether or not it is
+/// answered.
+const MAX_REPLIES: usize = 16;
 const SCAN_TIMEOUT: Duration = Duration::from_millis(400);
 const SCAN_WORKERS: usize = 64;
 
@@ -1602,33 +1615,34 @@ impl Drop for PromptGuard<'_> {
 
 // ── HTTP: the routes ─────────────────────────────────────────────────────────
 
-/// Decrements the live-connection count however the handler leaves.
+/// Decrements a live count -- of connections being handled, or of answers to
+/// announcements being made -- however the thread holding it leaves.
 ///
 /// A bare `fetch_sub` at the end of `handle_connection` would be wrong the
 /// first time anything in the handler returned early or panicked: the count
 /// would climb and never come down, and the daemon would refuse every
 /// connection for the rest of its life while doing nothing at all. Drop runs
 /// on every path out.
-struct ConnectionSlot<'a>(&'a AtomicUsize);
+struct Slot<'a>(&'a AtomicUsize);
 
-impl Drop for ConnectionSlot<'_> {
+impl Drop for Slot<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// Claim one of the MAX_CONNECTIONS slots, or refuse.
+/// Claim one of `cap` slots, or refuse.
 ///
 /// fetch_add-then-check rather than a compare-exchange loop: the count may
-/// briefly read one over the cap while two accepts race, which costs a
-/// connection that would have been allowed and nothing else. The cap is a
-/// ceiling on threads, not an exact quota.
-fn admit(live: &AtomicUsize) -> Option<ConnectionSlot<'_>> {
-    if live.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+/// briefly read one over the cap while two claims race, which costs a thread
+/// that would have been allowed and nothing else. The cap is a ceiling on
+/// threads, not an exact quota.
+fn admit(live: &AtomicUsize, cap: usize) -> Option<Slot<'_>> {
+    if live.fetch_add(1, Ordering::SeqCst) >= cap {
         live.fetch_sub(1, Ordering::SeqCst);
         return None;
     }
-    Some(ConnectionSlot(live))
+    Some(Slot(live))
 }
 
 fn serve_forever(listener: TcpListener, server: Arc<Server>) {
@@ -1639,7 +1653,7 @@ fn serve_forever(listener: TcpListener, server: Arc<Server>) {
             Ok(stream) => {
                 // Claimed before the thread is asked for, and given back by
                 // the guard however the handler ends.
-                let Some(slot) = admit(&LIVE) else {
+                let Some(slot) = admit(&LIVE, MAX_CONNECTIONS) else {
                     debug(format_args!("at {MAX_CONNECTIONS} connections, refusing one"));
                     // Dropping the stream closes it. Nothing is written back:
                     // the peer is either a sender that will retry or someone
@@ -3420,13 +3434,18 @@ fn listen(
 
         // Only an announcement expects a reply (spec 3.1).
         if truthy(message.get("announce")) {
+            static REPLYING: AtomicUsize = AtomicUsize::new(0);
+            let Some(slot) = admit(&REPLYING, MAX_REPLIES) else {
+                debug(format_args!("answering {MAX_REPLIES} announcements, so not this one"));
+                continue;
+            };
             let announcer = announcer(&address, &message);
             let socket = Arc::clone(&socket);
             let info = with_share(info);
-            if let Err(e) = thread::Builder::new()
-                .name("localsend-reply".into())
-                .spawn(move || reply(&socket, &announcer, &info))
-            {
+            if let Err(e) = thread::Builder::new().name("localsend-reply".into()).spawn(move || {
+                let _slot = slot;
+                reply(&socket, &announcer, &info)
+            }) {
                 debug(format_args!("could not start a reply: {e}"));
             }
         }
@@ -5026,13 +5045,14 @@ mod tests {
     fn the_connection_cap_holds_and_a_finished_handler_gives_its_slot_back() {
         let live = AtomicUsize::new(0);
 
-        let mut held: Vec<ConnectionSlot<'_>> =
-            (0..MAX_CONNECTIONS).map(|_| admit(&live).expect("under the cap")).collect();
+        let mut held: Vec<Slot<'_>> = (0..MAX_CONNECTIONS)
+            .map(|_| admit(&live, MAX_CONNECTIONS).expect("under the cap"))
+            .collect();
         assert_eq!(live.load(Ordering::SeqCst), MAX_CONNECTIONS);
 
         // What was unbounded: before the cap, this was another thread, and so
         // was the ten-thousandth.
-        assert!(admit(&live).is_none(), "the cap refuses the next connection");
+        assert!(admit(&live, MAX_CONNECTIONS).is_none(), "the cap refuses the next connection");
         assert_eq!(
             live.load(Ordering::SeqCst),
             MAX_CONNECTIONS,
@@ -5044,7 +5064,7 @@ mod tests {
         // failure that would otherwise wedge the daemon shut for good.
         held.pop();
         assert_eq!(live.load(Ordering::SeqCst), MAX_CONNECTIONS - 1);
-        let recovered = admit(&live);
+        let recovered = admit(&live, MAX_CONNECTIONS);
         assert!(recovered.is_some(), "and the freed slot is handed out again");
 
         drop(recovered);

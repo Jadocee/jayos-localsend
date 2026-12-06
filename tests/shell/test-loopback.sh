@@ -519,6 +519,31 @@ check "and beta the same" "beta|$PB" "$(answered "$FB")"
 check "neither lists itself, though its answer comes back to it through the group" "no|no" \
     "$(found "$A" "$FA" && echo yes || echo no)|$(found "$B" "$FB" && echo yes || echo no)"
 
+echo
+echo "a burst of announcements, answered by a bounded number of threads"
+# Three hundred devices announce at once, each naming a port that listens
+# and never accepts, so every answer -- a register with the announcer --
+# waits out its timeout in a thread of its own. Unbounded, alpha held one
+# thread for each; it answers a bounded number, and the rest go unanswered.
+python3 -I "$NET" listen > "$WORK/silent" 2>"$WORK/silent.err" &
+DAEMONS+=("$!")
+if until_true 50 test -s "$WORK/silent"; then
+    python3 -I "$NET" flood "$GROUP" "$DEFAULT" 300 "$(cat "$WORK/silent")" 2>"$WORK/flood.err"
+    PEAK=0
+    for _ in $(seq 15); do
+        n=$(find "/proc/${PID_OF[alpha]}/task" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
+        (( n > PEAK )) && PEAK=$n
+        sleep 0.1
+    done
+    # Heard, not merely sent: the kernel drops what a full receive buffer
+    # cannot hold, and the peer table keeps 256, so a hundred is the floor.
+    HEARD=$(jq '[.peers[] | select(.fingerprint | startswith("flood-"))] | length' "$A/peers.json" 2>/dev/null)
+    check "alpha heard over a hundred of them, and its threads stayed a few dozen at most" "yes|yes" \
+        "$( (( ${HEARD:-0} > 100 )) && echo yes || echo "no, ${HEARD:-none}")|$( (( PEAK > 0 && PEAK <= 40 )) && echo yes || echo "no, $PEAK threads")"
+else
+    bad "a port that listens and never accepts could not be held: $(cat "$WORK/silent.err")"
+fi
+
 for device in alpha beta; do
     check "$device's daemon ran to the end, and is stopped by the suite, not by a fault" "running" \
         "$(kill -0 "${PID_OF[$device]}" 2>/dev/null && echo running || { echo stopped; tail -n 3 "$WORK/$device/daemon.err"; })"
