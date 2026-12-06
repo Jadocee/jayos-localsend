@@ -142,6 +142,8 @@ check "status answers that nothing is happening, and succeeds" \
     '0|{"state":{},"peers":[],"port":null,"share":null}' "$ST|$(cat "$WORK/out")"
 check "its keys are status-keys.txt's, in its order" "$STATUS_KEYS" "$(printed_keys)"
 check "and nothing on stderr" "" "$(cat "$WORK/err")"
+check "having made its runtime directory, and the parent made with it, 0700 whatever the umask" "700|700" \
+    "$(stat -c %a "$LS_RUN" 2>/dev/null)|$(stat -c %a "$RUN/quickshell" 2>/dev/null)"
 
 # What a daemon leaves behind, written as the daemon writes it, read back.
 mkdir -p "$LS_RUN"
@@ -162,7 +164,8 @@ check "saying so on stderr, and naming the file" "1" "$(grep -c "ignoring unread
 rm -f "$LS_RUN"/*.json
 
 # QS_RUN_LOCALSEND names the runtime directory whole, as runtime.txt says.
-mkdir -p "$WORK/elsewhere"
+# 0700 whatever the umask: a directory its group may write is refused, below.
+mkdir -p "$WORK/elsewhere" && chmod 700 "$WORK/elsewhere"
 printf '{"state":"sent","peer":"tablet","total":2,"updated":9}\n' > "$WORK/elsewhere/state.json"
 EXTRA=(QS_RUN_LOCALSEND="$WORK/elsewhere")
 ST=$(run status)
@@ -415,6 +418,54 @@ else
     skip "send to a peer that announces https not exercised: there is no receiver to stand in for one"
 fi
 rm -f "$LS_RUN/peers.json"
+
+echo
+echo "the runtime directory, used only where it is this account's own"
+# Every verb that reads or writes there asks first, since QS_RUN_LOCALSEND can
+# name any directory, and in one another account may write, that account
+# could plant the share.json the daemon serves, the decision it takes as the
+# person's answer, the peers send dials or the session cancel tells. Only the
+# verbs that touch no network run here; the daemon and discover refuse in
+# tests/shell/test-loopback.sh, in a network of their own.
+FRESH="$WORK/fresh/localsend"
+EXTRA=(QS_RUN_LOCALSEND="$FRESH")
+ST=$(run status)
+check "one that is missing is made, 0700, as is the parent made with it, and status succeeds" "0|700|700" \
+    "$ST|$(stat -c %a "$FRESH" 2>/dev/null)|$(stat -c %a "$WORK/fresh" 2>/dev/null)"
+mkdir "$WORK/listed" && chmod 755 "$WORK/listed"
+EXTRA=(QS_RUN_LOCALSEND="$WORK/listed")
+ST=$(run status)
+check "one others may read and not write is used" "0" "$ST"
+
+SHARED="$WORK/shared"
+mkdir "$SHARED" && chmod 777 "$SHARED"
+EXTRA=(QS_RUN_LOCALSEND="$SHARED")
+for args in "status" "cancel" "unshare" "share $WORK/note.txt" "send phone $WORK/note.txt"; do
+    read -ra argv <<<"$args"
+    ST=$(run "${argv[@]}")
+    check "${args%% *}, with a runtime directory anybody may write: exit 1, one envelope, saying so" "1|1|1" \
+        "$ST|$(docs)|$(jq -r .error "$WORK/out" | grep -c "^the runtime directory $SHARED can be written by other accounts (mode 0777), so nothing was read from it or written to it: \`chmod go-w $SHARED\`")"
+done
+check "and nothing was written there by any of them" "" "$(ls -A "$SHARED")"
+chmod 770 "$SHARED"
+ST=$(run status)
+check "one its group may write is refused the same way" "1|1" \
+    "$ST|$(jq -r .error "$WORK/out" | grep -c "can be written by other accounts (mode 0770)")"
+chmod 700 "$SHARED"
+ln -s "$SHARED" "$WORK/linked"
+EXTRA=(QS_RUN_LOCALSEND="$WORK/linked")
+ST=$(run status)
+check "a link at its name is refused, though the directory it leads to is fine" "1|1" \
+    "$ST|$(jq -r .error "$WORK/out" | grep -c "^the runtime directory $WORK/linked is a link, not a directory")"
+EXTRA=(QS_RUN_LOCALSEND="$SHARED")
+if chown 65534 "$SHARED" 2>/dev/null && [[ "$(stat -c %u "$SHARED")" != "$(id -u)" ]]; then
+    ST=$(run share "$WORK/note.txt")
+    check "and one of another account's, closed to all but it, is refused, naming its owner" "1|1" \
+        "$ST|$(jq -r .error "$WORK/out" | grep -c "^the runtime directory $SHARED belongs to uid 65534, not to this account")"
+else
+    skip "a runtime directory of another account's not exercised: this account cannot give one away"
+fi
+EXTRA=()
 
 echo
 echo "port-free, which localsend-setup.sh branches on"

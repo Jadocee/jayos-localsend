@@ -18,7 +18,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -30,7 +30,10 @@ use std::time::{Duration, SystemTime};
 pub fn write_atomic(path: impl AsRef<Path>, contents: &[u8]) -> io::Result<()> {
     let path = path.as_ref();
     let dir = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)?;
+    // 0700 where it is made, as `paths::widget_dir` makes a directory: one
+    // taken away while a daemon runs is made again its owner's alone, rather
+    // than as the umask says.
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
 
     // The pid in the name, so two copies of the same helper racing each other
     // do not write to the same temporary and produce a mixture of both.
@@ -177,6 +180,19 @@ mod tests {
         let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "readable and writable by its owner alone: {mode:o}");
         fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn a_directory_it_has_to_make_is_its_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("makes_its_directory");
+        let p = dir.join("gone/again/f.json");
+        write_json(&p, &serde_json::json!({"f": 6})).unwrap();
+        for made in [dir.join("gone"), dir.join("gone/again")] {
+            let mode = fs::metadata(&made).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o700, "{} made {mode:o}", made.display());
+        }
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

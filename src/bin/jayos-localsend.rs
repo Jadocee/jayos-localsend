@@ -203,6 +203,9 @@ const COMMANDS: [&str; 7] = ["daemon", "discover", "send", "cancel", "status", "
 /// what the shell does when the toggle moves.
 #[derive(Debug)]
 struct Cfg {
+    /// The runtime directory, made 0700 where it was missing
+    /// (`paths::widget_dir`), and used only once `own_run_dir` has said it
+    /// is this account's own.
     run: PathBuf,
     download_dir: PathBuf,
     pin: String,
@@ -266,6 +269,73 @@ impl Cfg {
     fn share_file(&self) -> PathBuf {
         self.run.join("share.json")
     }
+}
+
+/// Whether the runtime directory is this account's own: a directory, not a
+/// link, owned by the effective uid, and writable by no other account. The
+/// reason it may not be used, said, where it is not; `paths::run_dir` has
+/// already made it 0700 where it was missing.
+///
+/// WHY EVERY VERB ASKS. What is read there decides what is done: the daemon
+/// serves the files share.json names and takes `decision` as the person's
+/// answer to a prompt, `send` sends to the address peers.json gives, `cancel`
+/// tells whichever peer `session` names, and `status` is what the LocalSend
+/// page shows. Where JayOS puts the directory, under $XDG_RUNTIME_DIR, it is
+/// the person's own; QS_RUN_LOCALSEND can name any other, and in one that
+/// another account may write, that account can plant any of those files,
+/// or swap one this program wrote for its own -- O_EXCL keeps a write from
+/// going through a link, not a file from being replaced after it. So each
+/// verb that reads or writes there asks, before it reads or writes anything,
+/// and refuses; `port-free`, which touches nothing there, does not.
+///
+/// Others' writes are the line, not their reads: a write is what plants a
+/// file, and the files themselves are made 0600 (`store::write_atomic`), so
+/// a directory others may list and not change gives them no file to read
+/// and none to plant.
+fn own_run_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let shown = dir.display();
+    let refused = "so nothing was read from it or written to it";
+    // symlink_metadata: a link at the directory's name is refused, not
+    // followed to whatever it points at, which whoever made the link chose.
+    let meta = fs::symlink_metadata(dir).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            format!("the runtime directory {shown} is missing and could not be made, {refused}")
+        } else {
+            format!("the runtime directory {shown} could not be read ({e}), {refused}")
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("the runtime directory {shown} is a link, not a directory, {refused}"));
+    }
+    if !meta.is_dir() {
+        return Err(format!("the runtime directory {shown} is not a directory, {refused}"));
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(format!(
+            "the runtime directory {shown} belongs to uid {}, not to this account (uid {euid}), \
+             {refused}: point QS_RUN_LOCALSEND at a directory of this account's own",
+            meta.uid()
+        ));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "the runtime directory {shown} can be written by other accounts (mode {:04o}), \
+             {refused}: `chmod go-w {shown}`, or point QS_RUN_LOCALSEND at a directory of this \
+             account's own",
+            meta.mode() & 0o7777
+        ));
+    }
+    Ok(())
+}
+
+/// `own_run_dir` over this run's directory, for a verb to begin with: its
+/// refusal, printed, where the directory may not be used, and `None` where
+/// the verb goes on.
+fn refused_run_dir() -> Option<ExitCode> {
+    own_run_dir(&cfg().run).err().map(emit::failure)
 }
 
 fn env_nonempty(key: &str) -> Option<String> {
@@ -3612,6 +3682,10 @@ fn cmd_daemon(program: &str, argv: &[String]) -> ExitCode {
         Ok(o) => o,
         Err(e) => return e.report(program, DAEMON_FLAGS),
     };
+    // Asked before the port is bound, so a daemon refused has taken nothing.
+    if let Some(refused) = refused_run_dir() {
+        return refused;
+    }
     let peers = Arc::new(Peers::new(opts.stale));
 
     let port = match bind_api() {
@@ -3699,6 +3773,9 @@ fn cmd_discover(program: &str, argv: &[String]) -> ExitCode {
         Ok(o) => o,
         Err(e) => return e.report(program, DISCOVER_FLAGS),
     };
+    if let Some(refused) = refused_run_dir() {
+        return refused;
+    }
     let peers = Arc::new(Peers::new(opts.timeout.as_secs_f64() * 3.0));
     let info = device_info(DEFAULT_PORT);
 
@@ -3756,6 +3833,9 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
         Ok(pin) => pin,
         Err(e) => return emit::failure(e),
     };
+    if let Some(refused) = refused_run_dir() {
+        return refused;
+    }
 
     let stored: Value =
         store::read_json(cfg().peers_file()).unwrap_or_else(|| json!({"peers": []}));
@@ -4030,6 +4110,9 @@ impl Read for ProgressReader {
 
 /// Spec 4.3, from whichever side is running.
 fn cmd_cancel() -> ExitCode {
+    if let Some(refused) = refused_run_dir() {
+        return refused;
+    }
     let session: Value = store::read_json(cfg().session_file()).unwrap_or_else(|| json!({}));
     let id = session.get("id").and_then(Value::as_str).unwrap_or("");
     let peer = session.get("peer");
@@ -4064,6 +4147,9 @@ struct Status {
 }
 
 fn cmd_status() -> ExitCode {
+    if let Some(refused) = refused_run_dir() {
+        return refused;
+    }
     let state: Value = store::read_json(cfg().state_file()).unwrap_or_else(|| json!({}));
     let stored: Value =
         store::read_json(cfg().peers_file()).unwrap_or_else(|| json!({"peers": []}));
@@ -4108,6 +4194,9 @@ fn cmd_share(program: &str, argv: &[String]) -> ExitCode {
         Ok(pin) => pin,
         Err(e) => return emit::failure(e),
     };
+    if let Some(refused) = refused_run_dir() {
+        return refused;
+    }
 
     // The daemon serves the share, so one that is not running would leave an
     // address that answers nothing. The port file can outlive the daemon, so
@@ -4180,6 +4269,9 @@ fn cmd_share(program: &str, argv: &[String]) -> ExitCode {
 
 /// `unshare`: stop offering what `share` offered.
 fn cmd_unshare() -> ExitCode {
+    if let Some(refused) = refused_run_dir() {
+        return refused;
+    }
     match fs::remove_file(cfg().share_file()) {
         Ok(()) => emit::success_with("stopped sharing"),
         Err(e) if e.kind() == io::ErrorKind::NotFound => emit::success_with("nothing was shared"),
@@ -6064,6 +6156,49 @@ mod tests {
         let inside = resolve_soft(&dir.join("nested/deep/file.txt")).expect("a missing path too");
         assert!(inside.starts_with(&root));
         assert!(inside.ends_with("nested/deep/file.txt"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_runtime_directory_is_used_only_where_it_is_this_accounts_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("run-dir");
+        let made = |name: &str, mode: u32| {
+            let path = dir.join(name);
+            fs::create_dir(&path).expect("a directory");
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("its mode");
+            path
+        };
+
+        // Its own and closed to writes by others, whatever reads it allows.
+        for mode in [0o700, 0o750, 0o755, 0o711] {
+            assert_eq!(own_run_dir(&made(&format!("own-{mode:o}"), mode)), Ok(()), "{mode:o}");
+        }
+        // Writable by its group or by anybody, the sticky bit /tmp has or not.
+        for mode in [0o770, 0o720, 0o707, 0o702, 0o777, 0o1777, 0o3770] {
+            let refused = own_run_dir(&made(&format!("open-{mode:o}"), mode)).unwrap_err();
+            assert!(
+                refused.contains(&format!("can be written by other accounts (mode {mode:04o})")),
+                "{mode:o}: {refused}"
+            );
+        }
+        // A link to a good one, a file, and nothing at all.
+        let good = made("good", 0o700);
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&good, &link).expect("a link");
+        assert!(own_run_dir(&link).unwrap_err().contains("is a link, not a directory"));
+        fs::write(dir.join("file"), b"").expect("a file");
+        assert!(own_run_dir(&dir.join("file")).unwrap_err().contains("is not a directory"));
+        assert!(own_run_dir(&dir.join("absent")).unwrap_err().contains("is missing"));
+
+        // Another account's: made only where this test may give one away.
+        let theirs = made("theirs", 0o700);
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let other = unsafe { libc::geteuid() }.wrapping_add(1);
+        if std::os::unix::fs::chown(&theirs, Some(other), None).is_ok() {
+            let refused = own_run_dir(&theirs).unwrap_err();
+            assert!(refused.contains(&format!("belongs to uid {other}")), "{refused}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

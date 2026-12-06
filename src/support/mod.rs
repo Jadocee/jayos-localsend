@@ -39,15 +39,25 @@
 //!
 //! The edits are two module paths -- `crate::emit` in `cli`, and a doc link
 //! in `emit` -- since the modules sit under `support` here. They are the same
-//! two jayos-todoist's copies carry, and `cli`, `emit` and `paths` are byte
-//! for byte that repository's `src/support/{cli,emit,paths}.rs`. `sysfs` and
-//! `sha256` needed none, and are byte for byte JayOS's.
+//! two jayos-todoist's copies carry, and `cli` and `emit` are byte for byte
+//! that repository's `src/support/{cli,emit}.rs`, as `paths` was until the
+//! fix below. `sysfs` and `sha256` needed none, and are byte for byte
+//! JayOS's.
 //!
-//! `store` carries one fix of its own: `write_atomic` makes its temporary
+//! `store` carries two fixes of its own. `write_atomic` makes its temporary
 //! with O_EXCL, after taking away whatever stood at its name, and with mode
 //! 0600, where JayOS's opened that name with `File::create`, following a
-//! link planted there and leaving the file as the umask said. Its test,
-//! `writes_through_no_link_and_keeps_the_file_to_its_owner`, is this copy's.
+//! link planted there and leaving the file as the umask said; and it makes a
+//! directory it has to -- the runtime directory, taken away under a running
+//! daemon -- 0700, where JayOS's made it as the umask said. Its tests,
+//! `writes_through_no_link_and_keeps_the_file_to_its_owner` and
+//! `a_directory_it_has_to_make_is_its_owners_alone`, are this copy's.
+//!
+//! `paths` carries one: `widget_dir` makes a missing directory, and each
+//! parent made with it, 0700, where JayOS's makes them as the umask says,
+//! since the program refuses a runtime directory other accounts may write
+//! and so has to make one they may not. `layout_follows_the_environment`
+//! holds it here.
 //!
 //! A fix to one copy is a fix to one copy: a change to any of these files in
 //! JayOS is carried here by hand, diffed from the commit above.

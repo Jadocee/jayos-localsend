@@ -13,7 +13,9 @@
 # A daemon alone, started bare as JayOS's island starts it: the port it takes
 # and says, `port-free` and `pgrep -f "jayos-localsend daemon"` as
 # localsend-setup.sh and the doctor ask after it, `status`, and the device it
-# says it is. Then two daemons on one network, which find each other by
+# says it is; and a daemon and `discover` refusing a runtime directory any
+# account may write, before either binds anything. Then two daemons on one
+# network, which find each other by
 # multicast and register with each other over HTTP; `discover`, as a third
 # device, listing both; `send` from one to the other, refused for a PIN,
 # accepted and declined through the decision file as the island writes it,
@@ -269,6 +271,23 @@ else
     bad "a daemon started bare wrote no port.json: $(head -c 300 "$WORK/solo/daemon.err")"
     stop solo
 fi
+
+echo
+echo "a daemon and discover, with a runtime directory anybody may write"
+# QS_RUN_LOCALSEND naming a directory another account could plant share.json
+# or decision in: each refuses before it binds or joins anything. Under a
+# timeout, so that one which did not refuse ends rather than holds the suite.
+SHARED="$WORK/shared"
+mkdir "$SHARED" && chmod 777 "$SHARED"
+for verb in daemon discover; do
+    prefix solo
+    timeout 10 "${PREFIX[@]}" QS_RUN_LOCALSEND="$SHARED" "$BIN" "$verb" --no-scan >"$WORK/out" 2>"$WORK/err"
+    ST=$?
+    check "$verb: exit 1 at once, one envelope, saying the directory can be written by other accounts" "1|1|1" \
+        "$ST|$(docs "$WORK/out")|$(jq -r .error "$WORK/out" | grep -c "^the runtime directory $SHARED can be written by other accounts (mode 0777)")"
+done
+ST=$(run_as solo port-free "$DEFAULT")
+check "having bound nothing and written nothing there" "0|" "$ST|$(ls -A "$SHARED")"
 
 echo
 echo "two daemons on one network, each finding the other"
