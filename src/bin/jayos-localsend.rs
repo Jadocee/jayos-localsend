@@ -443,6 +443,21 @@ impl<'de> Deserialize<'de> for Ordered {
                 while let Some((k, v)) = access.next_entry::<String, Value>()? {
                     out.push((k, v));
                 }
+                // A key named twice is refused, as a struct refuses a field
+                // named twice, where serde_json's own map keeps the last.
+                // These objects are keyed by file id, and a file named twice
+                // was two files under one id: a session granted for them
+                // held two tokens under it, of which an upload could match
+                // only the first, so it never completed, and held receiving
+                // shut to every other sender until it was left idle for five
+                // minutes. Which of the two a peer meant is not this
+                // program's to guess. A set rather than a search of what came
+                // before, which a body of a few megabytes would make
+                // quadratic.
+                let mut seen = HashSet::with_capacity(out.len());
+                if !out.iter().all(|(k, _)| seen.insert(k.as_str())) {
+                    return Err(serde::de::Error::custom("an object names one key twice"));
+                }
                 Ok(Ordered(out))
             }
         }
@@ -1898,7 +1913,8 @@ struct PrepareBody {
     info: Value,
     // Absent is 400 and an empty object is 204. A literal `"files": null` is
     // 400 here where the Python said 204 -- serde folds null into absent, and
-    // both answers mean "nothing to transfer".
+    // both answers mean "nothing to transfer". A file id named twice is 400
+    // too, as `Ordered` reads it.
     #[serde(default)]
     files: Option<Ordered>,
 }
@@ -5722,6 +5738,33 @@ mod tests {
             Some("last.txt")
         );
         assert_eq!(files.values().map(|f| as_int(f.get("size"))).sum::<i64>(), 3);
+    }
+
+    #[test]
+    fn a_file_named_twice_is_a_body_refused() {
+        let body = r#"{"info":{"alias":"phone"},"files":{
+            "a":{"fileName":"one.txt","size":1},
+            "a":{"fileName":"two.txt","size":1}}}"#;
+        assert!(serde_json::from_str::<PrepareBody>(body).is_err(), "one id, two files");
+        assert!(
+            serde_json::from_str::<SessionAccepted>(
+                r#"{"sessionId":"s","files":{"a":"1","a":"2"}}"#
+            )
+            .is_err(),
+            "nor a reply granting one file two tokens"
+        );
+        let cased = r#"{"files":{"a":{"size":1},"A":{"size":1}}}"#;
+        assert_eq!(
+            serde_json::from_str::<PrepareBody>(cased).expect("parses").files.map(|f| f.len()),
+            Some(2),
+            "ids differing in case are two ids"
+        );
+
+        // Over a socket, as a sender sends it: 400, as any body that cannot be
+        // read, and before anything is asked of the person.
+        let port = serving(server_with(PathBuf::from("/nonexistent"), ""));
+        let (code, _, answer) = http(port, "POST", &format!("{API}/prepare-upload"), body);
+        assert_eq!((code, json_of(&answer)), (400, json!({"message": "Invalid body"})));
     }
 
     #[test]

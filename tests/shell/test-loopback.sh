@@ -23,8 +23,8 @@
 # PIN read from a file; and
 # `share`, the page, `prepare-download`, a download and `unshare`, against the
 # daemon serving them, beta's debug log read for what it names; curl as a
-# sender, offering sizes that would make the prompt small and uploading one
-# file twice; an announcement neither daemon can register with, from a
+# sender, offering sizes that would make the prompt small, uploading one
+# file twice and naming one file twice; an announcement neither daemon can register with, from a
 # stand-in listening on the group's own address, which their answers reach
 # only if they are sent to the group; and a burst of three hundred
 # announcements, over which alpha's threads are counted. What each prints,
@@ -477,6 +477,16 @@ check "the same file again, with its token: 403, as LocalSend answers it, and no
 ST=$(upload f2)
 check "the other file still arrives, and with it the transfer" "200|received|2" \
     "$ST|$(until_true 50 grep -qs '"state": "received"' "$A/state.json"; jq -r '[.state, .total] | map(tostring) | join("|")' "$A/state.json")"
+
+echo
+echo "a sender naming one file twice"
+# One id twice in files was two files under one id: the session granted for
+# them could never complete, and held receiving shut to every other sender
+# until it was left idle for five minutes. It is a body that cannot be read.
+OFFER='{"info":{"alias":"curl","fingerprint":"curl"},"files":{"f1":{"id":"f1","fileName":"once.txt","size":5},"f1":{"id":"f1","fileName":"twice.txt","size":5}}}'
+ST=$(http "http://127.0.0.1:$PA/api/localsend/v2/prepare-upload" -X POST -H 'Content-Type: application/json' --data "$OFFER")
+check "400, Invalid body, at once, and nothing asked: alpha's state still says received" \
+    '400|{"message":"Invalid body"}|received' "$ST|$(jq -c . "$WORK/body")|$(jq -r .state "$A/state.json")"
 
 echo
 echo "share, from beta to a browser, behind beta's PIN"
