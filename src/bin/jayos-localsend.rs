@@ -1153,16 +1153,24 @@ impl PinLimiter {
     }
 }
 
-/// compare_digest, not `==`.
+/// compare_digest, not `==`: for the PIN, and for the session id and the
+/// token an upload carries and the session id a cancel does
+/// (`upload_authorised`, `cancel_authorised`).
 ///
 /// A plain comparison returns as soon as two bytes differ, so the time it
-/// takes leaks how much of the PIN was right. Over enough attempts that
-/// recovers it a digit at a time -- and the rate limit above bounds attempts,
-/// which is exactly the situation where a timing side channel is worth having.
+/// takes leaks how much of the secret was right. Over enough attempts that
+/// recovers it a character at a time -- and the rate limit above bounds
+/// attempts at the PIN, which is exactly the situation where a timing side
+/// channel is worth having; nothing limits guesses at a token.
+///
+/// Every byte of `expected` is compared, whatever `supplied` holds: where the
+/// lengths differ, `expected` is compared with itself, so the time is that of
+/// `expected`'s length alone, and tells neither where the two differ nor how
+/// long `supplied` is. `expected`'s length is told, as CPython's tells it.
 ///
 /// Bytes, where the Python compared str: `hmac.compare_digest` raises
 /// TypeError on a non-ASCII str, so a peer could kill the request handler with
-/// `?pin=é`. The length is leaked either way, as it is in CPython.
+/// `?pin=é`.
 fn constant_time_eq(supplied: &str, expected: &str) -> bool {
     let (a, b) = (supplied.as_bytes(), expected.as_bytes());
     let (left, right) = if a.len() == b.len() { (a, b) } else { (b, b) };
@@ -2051,8 +2059,14 @@ fn handle_upload(
         return respond(writer, 400, Some(&message("Missing parameters")), close_if_body(req));
     }
 
+    // Spec 4.2 pairs token and IP in one error for a reason: a token leaked to
+    // another host is still not usable from it. A request that is not this
+    // session's is told no more than that, whether the session was
+    // cancelled or not.
     let session = lock(&server.session).clone();
-    let Some(session) = session.filter(|s| s.id == session_id) else {
+    let Some(session) =
+        session.filter(|s| upload_authorised(s, &session_id, &file_id, &token, client_ip))
+    else {
         return respond(
             writer,
             403,
@@ -2069,14 +2083,9 @@ fn handle_upload(
         );
     }
 
-    // Spec 4.2 pairs token and IP in one error for a reason: a token leaked to
-    // another host is still not usable from it. A file under way or arrived
-    // is answered the same, as LocalSend's server answers it (begin_upload).
-    let expected_token = session.tokens.get(&file_id).and_then(Value::as_str).unwrap_or("");
-    let claim = (expected_token == token && client_ip == session.client_ip)
-        .then(|| session.begin_upload(&file_id))
-        .flatten();
-    let Some(claim) = claim else {
+    // A file under way or arrived is answered as a bad token is, as
+    // LocalSend's server answers it (begin_upload).
+    let Some(claim) = session.begin_upload(&file_id) else {
         return respond(
             writer,
             403,
@@ -2343,13 +2352,45 @@ fn stream_to_disk(
     Ok(Received { bytes: received, digest: digest.map(Sha256::hex) })
 }
 
+/// Whether this upload may go ahead: from the address the session was
+/// granted to, naming the session, with the token for this file.
+///
+/// The address first, and alone: a request from anywhere else is refused
+/// before either secret is compared, so it can learn nothing of them from
+/// how long the answer took. Then the session's id and the file's token, in
+/// constant time (`constant_time_eq`), and both whatever the first answers --
+/// `&`, not `&&` -- so the time says nothing of which was wrong either. They
+/// were compared with `==`, which stops at the first byte that differs, and
+/// nothing bounds how often a sender may ask: the time an upload took to
+/// refuse said how much of a token was right, a character at a time.
+fn upload_authorised(
+    session: &Session,
+    session_id: &str,
+    file_id: &str,
+    token: &str,
+    client_ip: &str,
+) -> bool {
+    if client_ip != session.client_ip {
+        return false;
+    }
+    // A file the session does not hold has no token to compare: it is
+    // refused rather than compared against nothing, which an empty token
+    // would match.
+    let Some(expected) = session.tokens.get(file_id).and_then(Value::as_str) else {
+        return false;
+    };
+    constant_time_eq(session_id, &session.id) & constant_time_eq(token, expected)
+}
+
 /// Whether this cancel may end this session.
 ///
 /// Its own function so it can be tested: the decision is two comparisons, and
 /// the one that was missing -- the address -- is the reason it is worth
 /// naming. See handle_cancel below for what a stranger could do without it.
+/// The address first, and the id then in constant time, as an upload's are
+/// (`upload_authorised`).
 fn cancel_authorised(session: &Session, session_id: &str, client_ip: &str) -> bool {
-    session.id == session_id && session.client_ip == client_ip
+    session.client_ip == client_ip && constant_time_eq(session_id, &session.id)
 }
 
 /// Spec 4.3.
@@ -5359,6 +5400,132 @@ mod tests {
             !cancel_authorised(&session, "", ""),
             "a cancel with nothing in it matches nothing"
         );
+    }
+
+    #[test]
+    fn an_upload_is_this_sessions_with_this_files_token_from_this_address() {
+        let mut files = Ordered::default();
+        files.push("one".into(), json!({"fileName": "a.txt", "size": 1}));
+        files.push("two".into(), json!({"fileName": "b.txt", "size": 1}));
+        let session = Session::new("phone", files, "10.0.0.2");
+        let id = session.id.clone();
+        let token = |file: &str| {
+            session.tokens.get(file).and_then(Value::as_str).unwrap_or_default().to_string()
+        };
+        let (one, two) = (token("one"), token("two"));
+        let allowed = |id: &str, file: &str, token: &str, from: &str| {
+            upload_authorised(&session, id, file, token, from)
+        };
+
+        assert!(allowed(&id, "one", &one, "10.0.0.2"), "the sender, with the file's own token");
+        assert!(!allowed(&id, "one", &two, "10.0.0.2"), "another file's token is not this one's");
+        assert!(!allowed(&id, "three", &one, "10.0.0.2"), "nor is a file the session never held");
+        assert!(!allowed(&id, "three", "", "10.0.0.2"), "whose token is no empty one");
+        assert!(!allowed("another", "one", &one, "10.0.0.2"), "another session's");
+        assert!(!allowed(&id, "one", &one, "10.0.0.9"), "the right token from another address");
+        assert!(!allowed(&id, "one", &one[..35], "10.0.0.2"), "a token cut short");
+        assert!(!allowed(&id, "one", &format!("{one}0"), "10.0.0.2"), "or one too long");
+    }
+
+    /// The guesses at `secret` that a comparison stopping early refuses
+    /// sooner: one wrong in its first byte, one in its last, a prefix of it,
+    /// and one a byte too long. `secret` is ASCII, so a byte flipped is text.
+    fn guesses_at(secret: &str) -> Vec<(&'static str, String)> {
+        let flipped = |at: usize| {
+            let mut bytes = secret.as_bytes().to_vec();
+            bytes[at] ^= 1;
+            String::from_utf8(bytes).expect("an ASCII secret stays text")
+        };
+        vec![
+            ("the first byte wrong", flipped(0)),
+            ("the last byte wrong", flipped(secret.len() - 1)),
+            ("a prefix", secret[..8].to_string()),
+            ("a byte too many", format!("{secret}a")),
+        ]
+    }
+
+    /// Whether `check` takes as long to refuse each of `guesses`: `Err`,
+    /// with each guess's time, where one took less than a quarter of
+    /// another's.
+    ///
+    /// The secrets guessed at are made a mebibyte long, so that where a
+    /// comparison stopped shows in its time over everything else a check
+    /// does: `==` stops at the first byte that differs, and at once for a
+    /// length that differs. At a sixteenth of this length, `==` reading the
+    /// whole of a secret was not four times slower than `==` stopping at
+    /// once, and went unseen; over a mebibyte it is many times slower. The fastest of many rounds for
+    /// each guess, each guess once a round, so that a pause or a change of
+    /// clock speed counts against no guess alone. A comparison that reads
+    /// every byte takes the same time over each guess; one that stops early
+    /// takes a small fraction of it over some.
+    fn refused_in_one_time(
+        guesses: &[(&str, String)],
+        check: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        let mut fastest = vec![Duration::MAX; guesses.len()];
+        for _ in 0..8 {
+            for (slot, (_, guess)) in fastest.iter_mut().zip(guesses) {
+                let start = Instant::now();
+                assert!(!std::hint::black_box(check(std::hint::black_box(guess))), "refused");
+                *slot = (*slot).min(start.elapsed());
+            }
+        }
+        let least = fastest.iter().min().copied().unwrap_or_default();
+        let most = fastest.iter().max().copied().unwrap_or_default();
+        if most < least * 4 {
+            return Ok(());
+        }
+        let times: Vec<String> = guesses
+            .iter()
+            .zip(fastest)
+            .map(|((what, _), took)| format!("{what}: {took:?}"))
+            .collect();
+        Err(times.join(", "))
+    }
+
+    #[test]
+    fn an_uploads_token_and_session_take_as_long_to_refuse_wherever_they_differ() {
+        let long = "a".repeat(1 << 20);
+        let held = |id: &str, token: &str| {
+            let mut files = Ordered::default();
+            files.push("one".into(), json!({"fileName": "a.txt", "size": 1}));
+            let mut session = Session::new("phone", files, "10.0.0.2");
+            session.id = id.to_string();
+            session.tokens = Ordered(vec![("one".into(), json!(token))]);
+            session
+        };
+        // One secret long at a time, the other short: both are compared on
+        // every call, and a long one beside would hide how the short one was.
+        let short = "s".repeat(36);
+        let session = held(&short, &long);
+        assert!(upload_authorised(&session, &short, "one", &long, "10.0.0.2"));
+        refused_in_one_time(&guesses_at(&long), |token| {
+            upload_authorised(&session, &short, "one", token, "10.0.0.2")
+        })
+        .expect("an upload's token, compared byte for byte");
+
+        // And the two compared whichever is wrong: a wrong session beside the
+        // right token takes as long to refuse as the right one beside a wrong
+        // token, where `&&` would skip the token's comparison.
+        let wrong_session = format!("t{}", &short[1..]);
+        let wrong_token = format!("b{}", &long[1..]);
+        let cases = [("a wrong session", "session".to_string()), ("a wrong token", "token".into())];
+        refused_in_one_time(&cases, |which| {
+            let (id, token) = match which {
+                "session" => (wrong_session.as_str(), long.as_str()),
+                _ => (short.as_str(), wrong_token.as_str()),
+            };
+            upload_authorised(&session, id, "one", token, "10.0.0.2")
+        })
+        .expect("both secrets compared on every call");
+
+        let session = held(&long, &short);
+        refused_in_one_time(&guesses_at(&long), |id| {
+            upload_authorised(&session, id, "one", &short, "10.0.0.2")
+        })
+        .expect("an upload's session, compared byte for byte");
+        refused_in_one_time(&guesses_at(&long), |id| cancel_authorised(&session, id, "10.0.0.2"))
+            .expect("a cancel's session, compared byte for byte");
     }
 
     #[test]
