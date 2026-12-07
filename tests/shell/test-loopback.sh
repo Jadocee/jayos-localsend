@@ -183,9 +183,16 @@ check "lo carries 224.0.0.0/4, and nothing else leaves this network" "lo" \
 # subshell, and $! its pid, not the program's, so a daemon started that way
 # is one the suite cannot stop or find. unshare, bash and env each exec the
 # next, so the pid $! names is the program's own.
+#
+# The hostname through sethostname(2), which python3's socket module makes:
+# the kernel lets that call through for root in the user namespace that owns
+# the UTS namespace, and lets a write to /proc/sys/kernel/hostname through
+# for the machine's own root alone. Run by anybody else, that write was
+# refused, and no daemon started. python3 runs as a child and exits, so the
+# chain of execs is unbroken.
 prefix() {
     local device=$1
-    PREFIX=(unshare --uts -- bash -c 'printf %s "$1" > /proc/sys/kernel/hostname && shift && exec "$@"' _ "$device"
+    PREFIX=(unshare --uts -- bash -c 'python3 -c "import socket, sys; socket.sethostname(sys.argv[1])" "$1" && shift && exec "$@"' _ "$device"
             env -i PATH="$PATH" HOME="$WORK/$device/home" XDG_RUNTIME_DIR="$WORK/$device/run"
             XDG_CONFIG_HOME="$WORK/$device/config")
     case $device in
