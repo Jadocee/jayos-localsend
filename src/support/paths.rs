@@ -166,12 +166,20 @@ impl Kind {
 /// three that forgot to say so wrote into a directory that was not there and
 /// reported an IO error for what was really a missing mkdir.
 ///
+/// Made 0700, and so is each parent made with it, where JayOS's makes them
+/// as the umask says, 0755 on most machines. What is kept in one is the
+/// person's own -- for jayos-localsend, a share's PIN, and the files the
+/// island trusts -- and a directory others may read is one step from one
+/// they may write; jayos-localsend refuses to use a runtime directory that
+/// is not its own and closed to writes by others, so it makes one that is.
+///
 /// The environment override is `QS_<KIND>_<WIDGET>` with the widget name
 /// uppercased, matching Paths.qml's `_resolve`.
 pub fn widget_dir(kind: Kind, widget: &str) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
     let key = format!("{}{}", kind.env_prefix(), widget.to_uppercase());
     let dir = env_dir(&key).unwrap_or_else(|| base(kind).join(widget));
-    let _ = fs::create_dir_all(&dir);
+    let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
     dir
 }
 
@@ -260,6 +268,23 @@ mod tests {
         unsafe { env::set_var("QS_SHELL_DIR", "/opt/shell") };
         assert_eq!(shell_dir(), PathBuf::from("/opt/shell"));
         assert_eq!(settings_path(), PathBuf::from("/opt/shell/settings.json"));
+
+        // A widget's directory is made where it is missing, 0700, and so is
+        // each parent made with it; one already there keeps its mode.
+        use std::os::unix::fs::PermissionsExt;
+        let made = env::temp_dir().join(format!("qs-core-widget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&made);
+        unsafe { env::set_var("QS_RUN_PATHSTEST", made.join("a/b")) };
+        assert_eq!(run_dir("pathstest"), made.join("a/b"));
+        let mode = |p: &Path| fs::metadata(p).map(|m| m.permissions().mode() & 0o7777).ok();
+        for dir in [made.clone(), made.join("a"), made.join("a/b")] {
+            assert_eq!(mode(&dir), Some(0o700), "{} made 0700", dir.display());
+        }
+        fs::set_permissions(made.join("a/b"), fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(run_dir("pathstest"), made.join("a/b"));
+        assert_eq!(mode(&made.join("a/b")), Some(0o750), "and one already there is left alone");
+        unsafe { env::remove_var("QS_RUN_PATHSTEST") };
+        let _ = fs::remove_dir_all(&made);
     }
 
     #[test]

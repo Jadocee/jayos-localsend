@@ -7,14 +7,18 @@
 //!
 //!     jayos-localsend daemon              discovery + HTTP server (the normal mode)
 //!     jayos-localsend discover [-t N]     one-shot peer scan, as JSON
-//!     jayos-localsend send <peer> <file>...
+//!     jayos-localsend send <peer> <file>... [--pin N | --pin-file PATH] [--checksum]
 //!     jayos-localsend cancel              abort the session in progress
 //!     jayos-localsend status              current state, as JSON
-//!     jayos-localsend share [--pin N] [--minutes M] [--checksum] <file>...
+//!     jayos-localsend share [--pin N | --pin-file PATH] [--minutes M] [--checksum] <file>...
 //!                                         offer files to a browser (spec 5)
 //!     jayos-localsend unshare             stop offering them
 //!     jayos-localsend port-free [PORT]    whether the port can be bound, as
 //!                                         the exit status alone
+//!
+//! `--pin N` puts the PIN in argv, which every account on the machine can
+//! read while the command runs; `--pin-file PATH` reads it from a file of the
+//! caller's own instead (`read_pin_file`).
 //!
 //! State for the shell is written to $XDG_RUNTIME_DIR/quickshell/localsend/:
 //!     peers.json     discovered peers
@@ -85,7 +89,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -158,6 +162,19 @@ const MAX_CONNECTIONS: usize = 64;
 
 /// The reply to an announcement (spec 3.1), and the legacy subnet probe (3.2).
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How many announcements may be being answered at once.
+///
+/// Each answer is a thread that registers with the announcer, and may wait
+/// REGISTER_TIMEOUT for it -- and an announcement is one unauthenticated
+/// datagram whose source anybody on the network can write. Answered without
+/// a bound, a few thousand of them a second, naming an address that never
+/// answers, held a thread and a socket each, for the reason MAX_CONNECTIONS
+/// gives: the session's memory, and its file descriptors, run out. Past the
+/// bound an announcement goes unanswered; a real device announces again
+/// within seconds, and is heard by its announcement whether or not it is
+/// answered.
+const MAX_REPLIES: usize = 16;
 const SCAN_TIMEOUT: Duration = Duration::from_millis(400);
 const SCAN_WORKERS: usize = 64;
 
@@ -186,6 +203,9 @@ const COMMANDS: [&str; 7] = ["daemon", "discover", "send", "cancel", "status", "
 /// what the shell does when the toggle moves.
 #[derive(Debug)]
 struct Cfg {
+    /// The runtime directory, made 0700 where it was missing
+    /// (`paths::widget_dir`), and used only once `own_run_dir` has said it
+    /// is this account's own.
     run: PathBuf,
     download_dir: PathBuf,
     pin: String,
@@ -248,6 +268,222 @@ impl Cfg {
     }
     fn share_file(&self) -> PathBuf {
         self.run.join("share.json")
+    }
+}
+
+/// Whether the runtime directory may be used: a directory, not a link, owned
+/// by the effective uid. One that is open to other accounts in any way is
+/// made 0700 first, and the mode it had comes back, for the caller to say;
+/// `None` where it was its owner's alone already. The reason it may not be
+/// used, where it may not; `paths::run_dir` has already made it 0700 where it
+/// was missing.
+///
+/// WHY EVERY VERB ASKS. What is read there decides what is done: the daemon
+/// serves the files share.json names and takes `decision` as the person's
+/// answer to a prompt, `send` sends to the address peers.json gives, `cancel`
+/// tells whichever peer `session` names, and `status` is what the LocalSend
+/// page shows. Where JayOS puts the directory, under $XDG_RUNTIME_DIR, it is
+/// the person's own; QS_RUN_LOCALSEND can name any other, and in one that
+/// another account may write, that account can plant any of those files,
+/// or swap one this program wrote for its own -- O_EXCL keeps a write from
+/// going through a link, not a file from being replaced after it. So each
+/// verb that reads or writes there asks, before it reads or writes anything
+/// there, binds a port or joins the group; `port-free`, which touches
+/// nothing there, does not.
+///
+/// WHY CLOSED, NOT REFUSED. A directory of this account's own that others
+/// may write was refused, and that stopped LocalSend outright for a person
+/// whose earlier version had made it under a umask of 002 -- though under
+/// $XDG_RUNTIME_DIR, which is 0700, no other account could ever have reached
+/// it. Its owner may close it, so the program does, and says so, as soon as
+/// it is asked. What another account may have planted in it before then is
+/// the other half, and each file is held to its own terms as it is read
+/// (`read_own`). A directory of another account's, a link and anything but
+/// a directory are refused as they were: none is this program's to change.
+///
+/// Asked of the name first, so that a link and anything but a directory are
+/// each said as what they are; then of the directory itself, by
+/// `close_to_others`.
+fn own_run_dir(dir: &Path) -> Result<Option<u32>, String> {
+    let shown = dir.display();
+    // symlink_metadata: a link at the directory's name is refused, not
+    // followed to whatever it points at, which whoever made the link chose.
+    let named = fs::symlink_metadata(dir).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            format!("the runtime directory {shown} is missing and could not be made, {RUN_REFUSED}")
+        } else {
+            format!("the runtime directory {shown} could not be read ({e}), {RUN_REFUSED}")
+        }
+    })?;
+    if named.file_type().is_symlink() {
+        return Err(format!(
+            "the runtime directory {shown} is a link, not a directory, {RUN_REFUSED}"
+        ));
+    }
+    if !named.is_dir() {
+        return Err(format!("the runtime directory {shown} is not a directory, {RUN_REFUSED}"));
+    }
+    close_to_others(dir)
+}
+
+/// How a refusal of the runtime directory ends: what it kept from happening.
+const RUN_REFUSED: &str = "so nothing was read from it or written to it";
+
+/// The directory at `dir`, opened with O_DIRECTORY and O_NOFOLLOW, asked
+/// whose it is, and made 0700 through that descriptor where it is this
+/// account's and open to others: the mode it had, or `None` where it was
+/// closed already. The mode lands on the directory that was asked whose it
+/// is, rather than on whatever the name holds by the time a chmod of the name
+/// reached it, and a link at the name by then is refused, not followed.
+fn close_to_others(dir: &Path) -> Result<Option<u32>, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let shown = dir.display();
+    // A link is ENOTDIR with O_DIRECTORY beside O_NOFOLLOW, where O_NOFOLLOW
+    // alone answers ELOOP.
+    let opened = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ENOTDIR | libc::ELOOP) => format!(
+                "the runtime directory {shown} is a link, or not a directory, {RUN_REFUSED}"
+            ),
+            _ => format!("the runtime directory {shown} could not be opened ({e}), {RUN_REFUSED}"),
+        })?;
+    let meta = opened.metadata().map_err(|e| {
+        format!("the runtime directory {shown} could not be read ({e}), {RUN_REFUSED}")
+    })?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(format!(
+            "the runtime directory {shown} belongs to uid {}, not to this account (uid {euid}), \
+             {RUN_REFUSED}: point QS_RUN_LOCALSEND at a directory of this account's own",
+            meta.uid()
+        ));
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode & 0o077 == 0 {
+        return Ok(None);
+    }
+    opened.set_permissions(fs::Permissions::from_mode(0o700)).map_err(|e| {
+        format!(
+            "the runtime directory {shown} is open to other accounts (mode {mode:04o}) and could \
+             not be made 0700 ({e}), {RUN_REFUSED}"
+        )
+    })?;
+    Ok(Some(mode))
+}
+
+/// `own_run_dir` over this run's directory, for a verb to begin with: its
+/// refusal, printed, where the directory may not be used, and `None` where
+/// the verb goes on, having said on stderr, in one line, that it closed the
+/// directory where it had to.
+fn refused_run_dir() -> Option<ExitCode> {
+    let dir = &cfg().run;
+    match own_run_dir(dir) {
+        Ok(None) => None,
+        Ok(Some(was)) => {
+            eprintln!(
+                "jayos-localsend: the runtime directory {} was open to other accounts (mode \
+                 {was:04o}), so it was made 0700",
+                dir.display()
+            );
+            None
+        }
+        Err(refusal) => Some(emit::failure(refusal)),
+    }
+}
+
+/// A file under the runtime directory, read where it is this account's own:
+/// `None` where it is absent, which is said of nothing, and where it is not
+/// this account's own, which is said once on stderr and taken as absent, as
+/// a file that cannot be parsed is.
+///
+/// Opened with O_NOFOLLOW, so a link at its name is not followed, and with
+/// O_NONBLOCK, so a FIFO at its name does not hold the reader until something
+/// writes to it; then asked, of what was opened, whether it is a regular file
+/// owned by the effective uid. A directory other accounts could write may
+/// hold what one of them planted there -- a share.json naming this account's
+/// files for the daemon to serve, a decision of "accept", a peers.json that
+/// sends to their address, a session that cancels at it -- or a link to a
+/// file of this account's own, which would be read as this program's state.
+/// Writing needed nothing more than it does: every file is written to a
+/// temporary made new and renamed over the name (`store::write_atomic`),
+/// which follows no link and replaces whatever stood there, and taking one
+/// away takes a link, never what it names. settings.json is not read this
+/// way: it is the person's own configuration, outside the directory, and
+/// often a link into a tree of their dotfiles.
+fn read_own(path: impl AsRef<Path>) -> Option<String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = path.as_ref();
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            refused_read(
+                path,
+                "it is a link, and nothing in the runtime directory is read through one",
+            );
+            return None;
+        }
+        Err(e) => {
+            refused_read(path, &e.to_string());
+            return None;
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(e) => {
+            refused_read(path, &e.to_string());
+            return None;
+        }
+    };
+    if !meta.is_file() {
+        refused_read(path, "it is not a regular file");
+        return None;
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        refused_read(path, &format!("it belongs to uid {}, not to this account", meta.uid()));
+        return None;
+    }
+    let mut text = String::new();
+    match (&file).read_to_string(&mut text) {
+        Ok(_) => Some(text),
+        Err(e) => {
+            refused_read(path, &e.to_string());
+            None
+        }
+    }
+}
+
+/// `read_own`, parsed: `None` where it is absent, refused or not the JSON it
+/// should be, the last said on stderr as `store::read_json` says it.
+fn read_own_json<T: serde::de::DeserializeOwned>(path: impl AsRef<Path>) -> Option<T> {
+    let path = path.as_ref();
+    let text = read_own(path)?;
+    match serde_json::from_str(&text) {
+        Ok(value) => Some(value),
+        Err(e) => {
+            eprintln!("warning: ignoring unreadable {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// A file `read_own` passed over, said on stderr once for each name: the
+/// daemon reads share.json at every request and every announcement, and one
+/// line each time would fill the shell's log with the same line.
+fn refused_read(path: &Path, why: &str) {
+    static SAID: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    if lock(SAID.get_or_init(Mutex::default)).insert(path.to_path_buf()) {
+        eprintln!("warning: ignoring {}: {why}", path.display());
     }
 }
 
@@ -356,6 +592,21 @@ impl<'de> Deserialize<'de> for Ordered {
                 while let Some((k, v)) = access.next_entry::<String, Value>()? {
                     out.push((k, v));
                 }
+                // A key named twice is refused, as a struct refuses a field
+                // named twice, where serde_json's own map keeps the last.
+                // These objects are keyed by file id, and a file named twice
+                // was two files under one id: a session granted for them
+                // held two tokens under it, of which an upload could match
+                // only the first, so it never completed, and held receiving
+                // shut to every other sender until it was left idle for five
+                // minutes. Which of the two a peer meant is not this
+                // program's to guess. A set rather than a search of what came
+                // before, which a body of a few megabytes would make
+                // quadratic.
+                let mut seen = HashSet::with_capacity(out.len());
+                if !out.iter().all(|(k, _)| seen.insert(k.as_str())) {
+                    return Err(serde::de::Error::custom("an object names one key twice"));
+                }
                 Ok(Ordered(out))
             }
         }
@@ -398,37 +649,74 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A version 4 UUID, as the session ids and upload tokens the spec asks for.
+/// A version 4 UUID, as the session ids and upload tokens the spec asks for,
+/// or why none could be made.
 ///
-/// The tokens are what authorise an upload, so this reads the kernel's
-/// generator rather than anything seeded from the clock.
-fn uuid4() -> String {
+/// The tokens are what authorise an upload, so this takes the kernel's
+/// generator, through getrandom(2), and where that cannot answer, makes
+/// none: what wanted one -- a session, a send, a share, a download's
+/// session -- is refused. It read /dev/urandom, and where that could not be read, made a
+/// token from the clock in nanoseconds, the pid and an address on the
+/// stack, on the reasoning that a weaker token beat refusing to receive at
+/// all. It does not: a peer knows the clock to within the moment it asked,
+/// and the pid and the address are narrow ranges, so such a token can be
+/// guessed, and a token is half of what holds an upload to the sender the
+/// person accepted, the address the other. A refusal is said, and the
+/// sender can ask again.
+fn uuid4() -> io::Result<String> {
     let mut bytes = [0u8; 16];
-    match File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)) {
-        Ok(()) => {}
-        Err(e) => {
-            // /dev/urandom missing is a broken machine, not a situation to
-            // paper over quietly -- but a token derived from the clock is
-            // still better than refusing to receive at all.
-            eprintln!("jayos-localsend: could not read /dev/urandom ({e}), so tokens are weaker");
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let mixed = Sha256::hex_of(
-                format!("{nanos}:{}:{:p}", std::process::id(), &bytes as *const u8).as_bytes(),
-            );
-            for (slot, pair) in bytes.iter_mut().zip(mixed.as_bytes().chunks(2)) {
-                *slot = u8::from_str_radix(&String::from_utf8_lossy(pair), 16).unwrap_or(0);
-            }
-        }
-    }
+    random_bytes(&mut bytes)?;
 
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
 
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+    Ok(format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]))
+}
+
+/// `buf`, filled by the kernel's generator: a call a signal interrupted is
+/// made again, and one that filled part of it is asked for the rest.
+///
+/// getrandom(2) needs no file. /dev/urandom can be missing where the program
+/// runs in a sandbox or a chroot with no /dev, or out of reach once the
+/// process holds every descriptor it may, and getrandom answers all the
+/// same. With no flags it reads the urandom source, which blocks only until
+/// the kernel's generator is first seeded, at boot.
+fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match getrandom(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "getrandom gave no bytes"))
+            }
+            Ok(got) => filled += got,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// One getrandom(2) call into `buf`: how much it filled, or its error. In a
+/// test, ENOSYS for the one call the test names, as a kernel without the
+/// call answers, since nothing else makes a working kernel's generator fail
+/// (`tests::FAILING_GETRANDOM`).
+fn getrandom(buf: &mut [u8]) -> io::Result<usize> {
+    #[cfg(test)]
+    {
+        if let Some(calls) = tests::FAILING_GETRANDOM.with(std::cell::Cell::get) {
+            tests::FAILING_GETRANDOM.with(|failing| failing.set(calls.checked_sub(1)));
+            if calls == 0 {
+                return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+            }
+        }
+    }
+    // SAFETY: `buf` is valid for writes of its whole length for the call.
+    let got = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
+    if got < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(got as usize)
 }
 
 // ── this machine ─────────────────────────────────────────────────────────────
@@ -957,7 +1245,7 @@ fn reserve_path(path: &Path) -> io::Result<(PathBuf, File)> {
     }
 
     let candidate =
-        path.with_file_name(format!("{stem}-{}{suffix}", &uuid4().replace('-', "")[..8]));
+        path.with_file_name(format!("{stem}-{}{suffix}", &uuid4()?.replace('-', "")[..8]));
     let file = opts.open(&candidate)?;
     Ok((candidate, file))
 }
@@ -1066,16 +1354,24 @@ impl PinLimiter {
     }
 }
 
-/// compare_digest, not `==`.
+/// compare_digest, not `==`: for the PIN, and for the session id and the
+/// token an upload carries and the session id a cancel does
+/// (`upload_authorised`, `cancel_authorised`).
 ///
 /// A plain comparison returns as soon as two bytes differ, so the time it
-/// takes leaks how much of the PIN was right. Over enough attempts that
-/// recovers it a digit at a time -- and the rate limit above bounds attempts,
-/// which is exactly the situation where a timing side channel is worth having.
+/// takes leaks how much of the secret was right. Over enough attempts that
+/// recovers it a character at a time -- and the rate limit above bounds
+/// attempts at the PIN, which is exactly the situation where a timing side
+/// channel is worth having; nothing limits guesses at a token.
+///
+/// Every byte of `expected` is compared, whatever `supplied` holds: where the
+/// lengths differ, `expected` is compared with itself, so the time is that of
+/// `expected`'s length alone, and tells neither where the two differ nor how
+/// long `supplied` is. `expected`'s length is told, as CPython's tells it.
 ///
 /// Bytes, where the Python compared str: `hmac.compare_digest` raises
 /// TypeError on a non-ASCII str, so a peer could kill the request handler with
-/// `?pin=é`. The length is leaked either way, as it is in CPython.
+/// `?pin=é`.
 fn constant_time_eq(supplied: &str, expected: &str) -> bool {
     let (a, b) = (supplied.as_bytes(), expected.as_bytes());
     let (left, right) = if a.len() == b.len() { (a, b) } else { (b, b) };
@@ -1104,6 +1400,19 @@ impl Request {
     fn path(&self) -> &str {
         let without_fragment = self.target.split('#').next().unwrap_or("");
         without_fragment.split('?').next().unwrap_or("")
+    }
+
+    /// The request as the debug log names it: its method and path, and never
+    /// its query.
+    ///
+    /// The query is where the protocol carries what proves a request may be
+    /// answered -- a prepare-upload's and a prepare-download's `pin`, an
+    /// upload's `token` and every session's id -- and the log took the whole
+    /// target, so LOCALSEND_DEBUG put the PIN receiving asks, as the peer
+    /// typed it, on stderr, and from there into whatever keeps the shell's
+    /// output.
+    fn logged(&self) -> String {
+        format!("{} {}", self.method, self.path())
     }
 
     /// parse_qs, reduced to what `[0]` on each list gave: the first value.
@@ -1366,18 +1675,22 @@ struct Session {
 struct Progress {
     done_bytes: i64,
     completed: HashSet<String>,
+    /// The files whose upload is under way, one request each.
+    uploading: HashSet<String>,
 }
 
 impl Session {
-    fn new(peer_alias: &str, files: Ordered, client_ip: &str) -> Session {
+    /// A session for `files`, a token for each, or why none could be made
+    /// (`uuid4`).
+    fn new(peer_alias: &str, files: Ordered, client_ip: &str) -> io::Result<Session> {
         let mut tokens = Ordered::default();
         for (id, _) in files.iter() {
-            tokens.push(id.clone(), Value::String(uuid4()));
+            tokens.push(id.clone(), Value::String(uuid4()?));
         }
-        let total_bytes = files.values().map(|f| as_int(f.get("size"))).sum();
+        let total_bytes = offered_bytes(&files);
 
-        Session {
-            id: uuid4(),
+        Ok(Session {
+            id: uuid4()?,
             peer: peer_alias.to_string(),
             client_ip: client_ip.to_string(),
             files,
@@ -1386,7 +1699,7 @@ impl Session {
             progress: Mutex::new(Progress::default()),
             cancelled: AtomicBool::new(false),
             last_seen: Mutex::new(Instant::now()),
-        }
+        })
     }
 
     fn cancelled(&self) -> bool {
@@ -1408,6 +1721,72 @@ impl Session {
         }
         (done * 100 / self.total_bytes).min(100)
     }
+
+    /// `file_id`'s upload, while no other is under way and the file has not
+    /// arrived; `None` otherwise.
+    ///
+    /// A token was good for any number of uploads, so a sender accepted for
+    /// two files could send the first again and again, each copy kept beside
+    /// the last under the next free name, until the disk was full -- where
+    /// the person had accepted the bytes the prompt showed, once -- and two
+    /// uploads of one file at the same time were each written whole. LocalSend's
+    /// own server takes a file's upload only while the file is pending, and
+    /// answers one already under way or finished with 403 "Invalid token or IP
+    /// address" (`upload` in packages/core/src/http/server/v2.rs, read). An
+    /// upload that fails removes what it wrote and gives the file back, so
+    /// the disk holds one copy of each file at most, whatever a sender tries.
+    fn begin_upload<'a>(&'a self, file_id: &'a str) -> Option<UploadClaim<'a>> {
+        let mut progress = lock(&self.progress);
+        if progress.completed.contains(file_id) || !progress.uploading.insert(file_id.to_string()) {
+            return None;
+        }
+        Some(UploadClaim { session: self, file_id })
+    }
+}
+
+/// A file's upload under way, given back however its handler leaves -- an
+/// early return, a failure or a panic -- unless the file arrived.
+///
+/// A drop rather than a removal at each way out, for the reason
+/// `PromptGuard` gives: one way out that forgot would leave the file taken
+/// for the life of the session, and its sender refused for good.
+struct UploadClaim<'a> {
+    session: &'a Session,
+    file_id: &'a str,
+}
+
+impl UploadClaim<'_> {
+    /// The file arrived whole: its bytes counted, and the file never taken
+    /// again. Whether every file of the session has now arrived.
+    fn arrived(self, bytes: u64) -> bool {
+        let mut progress = lock(&self.session.progress);
+        progress.done_bytes += bytes as i64;
+        progress.completed.insert(self.file_id.to_string());
+        progress.completed.len() >= self.session.files.len()
+    }
+}
+
+impl Drop for UploadClaim<'_> {
+    fn drop(&mut self) {
+        lock(&self.session.progress).uploading.remove(self.file_id);
+    }
+}
+
+/// The bytes a peer offers, as the island's prompt shows them and progress is
+/// measured against: each file's `size`, a negative one as none, summed
+/// without overflowing.
+///
+/// Summed as they came, the sizes a peer chose could make the prompt lie. A
+/// negative size took its bytes off another's, so a file offered at i64's
+/// largest size, beside one at that size's negative plus twelve, was shown
+/// as twelve bytes; and two near i64's limit overflowed, which a debug build
+/// panics on and the release build, which does not check, wraps round to
+/// whatever small number is left. The person accepted the bytes shown, and each
+/// upload is held to its own file's size alone (handle_upload), so the
+/// sender could then send as much as the largest size allowed. Saturated,
+/// the total is never less than any file may bring.
+fn offered_bytes(files: &Ordered) -> i64 {
+    files.values().map(|f| as_int(f.get("size")).max(0)).fold(0, i64::saturating_add)
 }
 
 /// How long a granted session may sit with no upload activity before the slot
@@ -1468,24 +1847,32 @@ impl Server {
     ///
     /// Sessions of an earlier share go first, so a link handed out for files
     /// somebody has since stopped sharing reaches nothing.
-    fn download_session(&self, share: &Share, client_ip: &str, asked: Option<&str>) -> String {
+    ///
+    /// A new one is made before an old one is given up for it, so a session
+    /// that cannot be made (`uuid4`) costs nobody theirs.
+    fn download_session(
+        &self,
+        share: &Share,
+        client_ip: &str,
+        asked: Option<&str>,
+    ) -> io::Result<String> {
         let mut table = lock(&self.downloads);
         table.retain(|_, s| s.share == share.id);
         if let Some(id) =
             asked.filter(|id| table.get(*id).is_some_and(|s| s.client_ip == client_ip))
         {
-            return id.to_string();
+            return Ok(id.to_string());
         }
         if let Some(id) = table.iter().find(|(_, s)| s.client_ip == client_ip).map(|(id, _)| id) {
-            return id.clone();
+            return Ok(id.clone());
         }
+        let id = uuid4()?;
         if table.len() >= MAX_DOWNLOAD_SESSIONS {
             if let Some(oldest) = table.iter().min_by_key(|(_, s)| s.made).map(|(id, _)| id.clone())
             {
                 table.remove(&oldest);
             }
         }
-        let id = uuid4();
         table.insert(
             id.clone(),
             DownloadSession {
@@ -1494,7 +1881,7 @@ impl Server {
                 made: Instant::now(),
             },
         );
-        id
+        Ok(id)
     }
 
     /// Whether `id` was handed to this address, for this share.
@@ -1521,33 +1908,34 @@ impl Drop for PromptGuard<'_> {
 
 // ── HTTP: the routes ─────────────────────────────────────────────────────────
 
-/// Decrements the live-connection count however the handler leaves.
+/// Decrements a live count -- of connections being handled, or of answers to
+/// announcements being made -- however the thread holding it leaves.
 ///
 /// A bare `fetch_sub` at the end of `handle_connection` would be wrong the
 /// first time anything in the handler returned early or panicked: the count
 /// would climb and never come down, and the daemon would refuse every
 /// connection for the rest of its life while doing nothing at all. Drop runs
 /// on every path out.
-struct ConnectionSlot<'a>(&'a AtomicUsize);
+struct Slot<'a>(&'a AtomicUsize);
 
-impl Drop for ConnectionSlot<'_> {
+impl Drop for Slot<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// Claim one of the MAX_CONNECTIONS slots, or refuse.
+/// Claim one of `cap` slots, or refuse.
 ///
 /// fetch_add-then-check rather than a compare-exchange loop: the count may
-/// briefly read one over the cap while two accepts race, which costs a
-/// connection that would have been allowed and nothing else. The cap is a
-/// ceiling on threads, not an exact quota.
-fn admit(live: &AtomicUsize) -> Option<ConnectionSlot<'_>> {
-    if live.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+/// briefly read one over the cap while two claims race, which costs a thread
+/// that would have been allowed and nothing else. The cap is a ceiling on
+/// threads, not an exact quota.
+fn admit(live: &AtomicUsize, cap: usize) -> Option<Slot<'_>> {
+    if live.fetch_add(1, Ordering::SeqCst) >= cap {
         live.fetch_sub(1, Ordering::SeqCst);
         return None;
     }
-    Some(ConnectionSlot(live))
+    Some(Slot(live))
 }
 
 fn serve_forever(listener: TcpListener, server: Arc<Server>) {
@@ -1558,7 +1946,7 @@ fn serve_forever(listener: TcpListener, server: Arc<Server>) {
             Ok(stream) => {
                 // Claimed before the thread is asked for, and given back by
                 // the guard however the handler ends.
-                let Some(slot) = admit(&LIVE) else {
+                let Some(slot) = admit(&LIVE, MAX_CONNECTIONS) else {
                     debug(format_args!("at {MAX_CONNECTIONS} connections, refusing one"));
                     // Dropping the stream closes it. Nothing is written back:
                     // the peer is either a sender that will retry or someone
@@ -1603,7 +1991,7 @@ fn handle_connection(stream: TcpStream, server: &Server) {
     let mut reader = BufReader::new(stream);
 
     while let Some(request) = read_request(&mut reader) {
-        debug(format_args!("{client_ip} {} {}", request.method, request.target));
+        debug(format_args!("{client_ip} {}", request.logged()));
         let outcome = route(&mut reader, &mut writer, &request, server, &client_ip);
         if outcome == Outcome::Close || request.wants_close() {
             break;
@@ -1721,7 +2109,8 @@ struct PrepareBody {
     info: Value,
     // Absent is 400 and an empty object is 204. A literal `"files": null` is
     // 400 here where the Python said 204 -- serde folds null into absent, and
-    // both answers mean "nothing to transfer".
+    // both answers mean "nothing to transfer". A file id named twice is 400
+    // too, as `Ordered` reads it.
     #[serde(default)]
     files: Option<Ordered>,
 }
@@ -1787,12 +2176,31 @@ fn handle_prepare_upload(
     let alias = safe_field(request.info.get("alias"), client_ip);
     server.peers.add(&request.info, client_ip);
 
+    // The session and its tokens, made before the person is asked: where the
+    // kernel's generator cannot make them (`uuid4`), the sender is refused
+    // with nothing put on screen, rather than the person asked about a
+    // transfer that could not then be granted.
+    let session = match Session::new(&alias, files, client_ip) {
+        Ok(session) => session,
+        Err(e) => {
+            eprintln!(
+                "jayos-localsend: could not make a session's tokens ({e}), so it was refused"
+            );
+            return respond(
+                writer,
+                500,
+                Some(&message("Unknown error by receiver")),
+                Outcome::Keep,
+            );
+        }
+    };
+
     // Cleared before the prompt is published, not inside the wait: the island
     // reacts the moment it sees "pending", so clearing afterwards deletes the
     // very answer it just wrote and every transfer is declined.
     let _ = fs::remove_file(cfg().decision_file());
 
-    let first = files.first().cloned().unwrap_or_else(|| json!({}));
+    let first = session.files.first().cloned().unwrap_or_else(|| json!({}));
     // Through safe_field, like the alias beside it.
     //
     // This string is the ONE thing the user reads before answering, and it was
@@ -1804,13 +2212,13 @@ fn handle_prepare_upload(
     // grows the decision row and shifts the accept and decline buttons out
     // from under the cursor that is about to answer the prompt.
     let first_name = json!(safe_field(first.get("fileName"), "file"));
-    let total: i64 = files.values().map(|f| as_int(f.get("size"))).sum();
+    let total = session.total_bytes;
 
     set_state(json!({
         "state": "pending",
         "peer": alias,
         "file": first_name,
-        "count": files.len(),
+        "count": session.files.len(),
         "bytes": total,
     }));
 
@@ -1821,8 +2229,11 @@ fn handle_prepare_upload(
         return respond(writer, 403, Some(&message("Rejected")), Outcome::Keep);
     }
 
-    let count = files.len();
-    let session = Arc::new(Session::new(&alias, files, client_ip));
+    let count = session.files.len();
+    // Its idle window from when it is granted, not from when the person was
+    // asked.
+    session.touch();
+    let session = Arc::new(session);
     {
         let now = Instant::now();
         let mut current = lock(&server.session);
@@ -1882,8 +2293,14 @@ fn handle_upload(
         return respond(writer, 400, Some(&message("Missing parameters")), close_if_body(req));
     }
 
+    // Spec 4.2 pairs token and IP in one error for a reason: a token leaked to
+    // another host is still not usable from it. A request that is not this
+    // session's is told no more than that, whether the session was
+    // cancelled or not.
     let session = lock(&server.session).clone();
-    let Some(session) = session.filter(|s| s.id == session_id) else {
+    let Some(session) =
+        session.filter(|s| upload_authorised(s, &session_id, &file_id, &token, client_ip))
+    else {
         return respond(
             writer,
             403,
@@ -1900,17 +2317,16 @@ fn handle_upload(
         );
     }
 
-    // Spec 4.2 pairs token and IP in one error for a reason: a token leaked to
-    // another host is still not usable from it.
-    let expected_token = session.tokens.get(&file_id).and_then(Value::as_str).unwrap_or("");
-    if expected_token != token || client_ip != session.client_ip {
+    // A file under way or arrived is answered as a bad token is, as
+    // LocalSend's server answers it (begin_upload).
+    let Some(claim) = session.begin_upload(&file_id) else {
         return respond(
             writer,
             403,
             Some(&message("Invalid token or IP address")),
             close_if_body(req),
         );
-    }
+    };
 
     // Authorised, so the sender is alive: the idle window starts again here as
     // well as on each chunk, because a large file that is slow to start still
@@ -2083,12 +2499,7 @@ fn handle_upload(
                 }
             }
 
-            let finished = {
-                let mut progress = lock(&session.progress);
-                progress.done_bytes += received.bytes as i64;
-                progress.completed.insert(file_id.clone());
-                progress.completed.len() >= session.files.len()
-            };
+            let finished = claim.arrived(received.bytes);
 
             let outcome = respond(writer, 200, None, outcome);
 
@@ -2175,13 +2586,45 @@ fn stream_to_disk(
     Ok(Received { bytes: received, digest: digest.map(Sha256::hex) })
 }
 
+/// Whether this upload may go ahead: from the address the session was
+/// granted to, naming the session, with the token for this file.
+///
+/// The address first, and alone: a request from anywhere else is refused
+/// before either secret is compared, so it can learn nothing of them from
+/// how long the answer took. Then the session's id and the file's token, in
+/// constant time (`constant_time_eq`), and both whatever the first answers --
+/// `&`, not `&&` -- so the time says nothing of which was wrong either. They
+/// were compared with `==`, which stops at the first byte that differs, and
+/// nothing bounds how often a sender may ask: the time an upload took to
+/// refuse said how much of a token was right, a character at a time.
+fn upload_authorised(
+    session: &Session,
+    session_id: &str,
+    file_id: &str,
+    token: &str,
+    client_ip: &str,
+) -> bool {
+    if client_ip != session.client_ip {
+        return false;
+    }
+    // A file the session does not hold has no token to compare: it is
+    // refused rather than compared against nothing, which an empty token
+    // would match.
+    let Some(expected) = session.tokens.get(file_id).and_then(Value::as_str) else {
+        return false;
+    };
+    constant_time_eq(session_id, &session.id) & constant_time_eq(token, expected)
+}
+
 /// Whether this cancel may end this session.
 ///
 /// Its own function so it can be tested: the decision is two comparisons, and
 /// the one that was missing -- the address -- is the reason it is worth
 /// naming. See handle_cancel below for what a stranger could do without it.
+/// The address first, and the id then in constant time, as an upload's are
+/// (`upload_authorised`).
 fn cancel_authorised(session: &Session, session_id: &str, client_ip: &str) -> bool {
-    session.id == session_id && session.client_ip == client_ip
+    session.client_ip == client_ip && constant_time_eq(session_id, &session.id)
 }
 
 /// Spec 4.3.
@@ -2240,7 +2683,7 @@ struct Share {
 impl Share {
     /// The share recorded at `path`, while it lasts.
     fn load(path: &Path, now: i64) -> Option<Share> {
-        let share: Share = store::read_json(path)?;
+        let share: Share = read_own_json(path)?;
         (share.expires > now && !share.files.is_empty()).then_some(share)
     }
 
@@ -2337,7 +2780,15 @@ fn handle_prepare_download(
     }
 
     let asked = query.get("sessionId").map(String::as_str);
-    let session_id = server.download_session(&share, client_ip, asked);
+    let session_id = match server.download_session(&share, client_ip, asked) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!(
+                "jayos-localsend: could not make a download's session ({e}), so it was refused"
+            );
+            return respond(writer, 500, Some(&message("Unknown error by receiver")), after);
+        }
+    };
     let reply = PrepareDownloadReply { info: server.our_info(), session_id, files: &share.files };
     respond_json(writer, 200, &reply, after)
 }
@@ -2518,7 +2969,24 @@ fn handle_page(
             ask(429, "Too many wrong PINs from here. Wait a minute, then try again.")
         }
         PinAnswer::Fine => {
-            let session = server.download_session(&share, client_ip, None);
+            let session = match server.download_session(&share, client_ip, None) {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!(
+                        "jayos-localsend: could not make a download's session ({e}), so a page \
+                         was refused"
+                    );
+                    let note =
+                        "<p class=\"note\">The files could not be opened just now. Try again \
+                                in a moment.</p>";
+                    return write_page(
+                        writer,
+                        500,
+                        &page(&format!("Files from {alias}"), note),
+                        after,
+                    );
+                }
+            };
             let mut rows = String::new();
             for (id, meta) in share.files.iter() {
                 let name = html_escape(&string_or(meta.get("fileName"), "file"));
@@ -2572,7 +3040,7 @@ fn write_page(writer: &mut TcpStream, code: u16, body: &str, outcome: Outcome) -
 fn wait_for_decision(timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Ok(text) = fs::read_to_string(cfg().decision_file()) {
+        if let Some(text) = read_own(cfg().decision_file()) {
             let value = text.trim().to_string();
             if !value.is_empty() {
                 let _ = fs::remove_file(cfg().decision_file());
@@ -2616,9 +3084,10 @@ impl Pin {
             return None;
         }
         let mut bytes = [0u8; 32];
-        for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
-            let high = char::from(pair[0]).to_digit(16)?;
-            let low = char::from(pair[1]).to_digit(16)?;
+        let (pairs, _) = digits.as_chunks::<2>();
+        for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
+            let high = char::from(*high).to_digit(16)?;
+            let low = char::from(*low).to_digit(16)?;
             *byte = ((high << 4) | low) as u8;
         }
         Some(Pin(bytes))
@@ -2776,10 +3245,11 @@ fn identity() -> Result<&'static Identity, String> {
 impl Identity {
     /// An ECDSA P-256 key, and a certificate it signs itself. P-256 because
     /// every TLS stack takes it and making one costs nothing; an RSA key,
-    /// which LocalSend's apps make, is one rcgen cannot make with ring. The
-    /// certificate has rcgen's dates, 1975 to 4096, as LocalSend's current
-    /// ones do: one that lives as long as this process has nothing to expire
-    /// for.
+    /// which LocalSend's apps make, takes aws-lc-rs a measurable pause to
+    /// make and buys nothing from a peer that takes any key it can verify.
+    /// The certificate has rcgen's dates, 1975 to 4096, as LocalSend's
+    /// current ones do: one that lives as long as this process has nothing to
+    /// expire for.
     fn generate() -> Result<Identity, String> {
         let key = rcgen::KeyPair::generate()
             .map_err(|e| format!("could not make this machine's key for https: {e}"))?;
@@ -2804,7 +3274,7 @@ impl Identity {
 /// machine's presented.
 fn pinned_tls(pin: Pin) -> Result<Arc<rustls::ClientConfig>, String> {
     let identity = identity()?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier =
         Arc::new(PinnedPeer { pin, algorithms: provider.signature_verification_algorithms });
     let config = rustls::ClientConfig::builder_with_provider(provider)
@@ -2826,7 +3296,7 @@ fn pinned_tls(pin: Pin) -> Result<Arc<rustls::ClientConfig>, String> {
 /// The TLS of a request to a peer: none for http, and for https a handshake
 /// held to the peer's certificate.
 ///
-/// Made as ureq's own rustls connector is (src/tls/rustls.rs in ureq 3.5.2),
+/// Made as ureq's own rustls connector is (src/tls/rustls.rs in ureq 3.6.0),
 /// with its verifier and its client certificate this program's: ureq's
 /// TlsConfig takes a client certificate, but has no room for a verifier of
 /// the caller's own.
@@ -3066,8 +3536,11 @@ fn read_reply<T: serde::de::DeserializeOwned>(
     serde_json::from_str(&text).map_err(|e| PeerError::Reply(e.to_string()))
 }
 
-/// Spec 3.1, and 3.2's probe: this device's info to a peer's register, and
-/// the peer's own in answer.
+/// Spec 3.1, and 3.2's probe: this device's info, `info` serialised, to a
+/// peer's register, and the peer's own in answer.
+///
+/// Serialised by the caller, once: the subnet scan posts the same info to
+/// every address of a /24, and serialised here it was made 254 times.
 ///
 /// To an https peer as to any, with the fingerprint this device announces,
 /// though the certificate it presents has another: LocalSend's server then
@@ -3076,12 +3549,11 @@ fn read_reply<T: serde::de::DeserializeOwned>(
 /// itself, by registering with it in turn, over the http and under the
 /// fingerprint this device announces. Claiming the certificate's would have
 /// it listed twice, once under a fingerprint that changes with every run.
-fn register_with(agent: &ureq::Agent, base: &str, info: &DeviceInfo) -> Result<Value, PeerError> {
-    let body = serde_json::to_vec(info).map_err(|e| PeerError::Request(ureq::Error::Json(e)))?;
+fn register_with(agent: &ureq::Agent, base: &str, info: &[u8]) -> Result<Value, PeerError> {
     let mut response = agent
         .post(format!("{base}/register"))
         .header("Content-Type", "application/json")
-        .send(&body[..])
+        .send(info)
         .map_err(PeerError::Request)?;
     read_reply(&mut response)
 }
@@ -3158,6 +3630,28 @@ fn cancel_session(agent: &ureq::Agent, base: &str, session_id: &str) -> Result<(
 
 // ── discovery ────────────────────────────────────────────────────────────────
 
+/// An IPv4 socket of `kind`, made close-on-exec, for the two that have to be
+/// made through libc: the multicast group's, whose options go between
+/// socket() and bind(), and `port-free`'s, bound with SO_REUSEADDR.
+///
+/// SOCK_CLOEXEC, as std makes every socket and file it opens. Nothing here
+/// execs today, but a socket made without it would pass into whatever a
+/// later version, or a library it links, starts: the group's, bound to 53317
+/// beside the LocalSend app, would be held by that program after the daemon
+/// had gone, and its datagrams read there. In the call that makes the
+/// socket, not an fcntl after it, which would leave a moment in which an exec
+/// on another thread takes it anyway.
+fn inet_socket(kind: libc::c_int, protocol: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: a plain socket(2) call, with no pointer passed.
+    let raw = unsafe { libc::socket(libc::AF_INET, kind | libc::SOCK_CLOEXEC, protocol) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a descriptor socket(2) has just made, and nothing else
+    // holds it: OwnedFd closes it on every path out of the caller.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
 /// A UDP socket for the announcement group.
 ///
 /// SO_REUSEPORT is what lets the LocalSend app and this hold 53317 at the same
@@ -3170,16 +3664,15 @@ fn multicast_socket(bind: bool) -> io::Result<UdpSocket> {
         return Ok(socket);
     }
 
-    // SAFETY: the options have to be set between socket() and bind(), which
-    // std's UdpSocket::bind does in one step, so the fd is made here. It is
-    // handed to OwnedFd immediately, which closes it on every error path.
-    unsafe {
-        let raw = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let owned = OwnedFd::from_raw_fd(raw);
+    // The options have to be set between socket() and bind(), which std's
+    // UdpSocket::bind does in one step, so the socket is made here, owned
+    // from the start, which closes it on every error path.
+    let owned = inet_socket(libc::SOCK_DGRAM, libc::IPPROTO_UDP)?;
+    let raw = owned.as_raw_fd();
 
+    // SAFETY: every pointer passed below is to a value that outlives its
+    // call, of the size the call is told.
+    unsafe {
         let one: libc::c_int = 1;
         setsockopt(&owned, libc::SOL_SOCKET, libc::SO_REUSEADDR, &one)?;
         // Best effort: an old kernel without it still works, just not
@@ -3220,7 +3713,6 @@ unsafe fn setsockopt<T>(
     name: libc::c_int,
     value: &T,
 ) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     // SAFETY: value outlives the call and its size is what setsockopt is told.
     let result = unsafe {
         libc::setsockopt(
@@ -3278,11 +3770,12 @@ fn announcer(address: &str, message: &Value) -> Value {
 /// back to its own members, and `listen` passes over it as it passes over
 /// this device's announcements: it carries this device's fingerprint.
 fn reply(socket: &UdpSocket, announcer: &Value, info: &DeviceInfo) {
+    let Ok(body) = serde_json::to_vec(info) else { return };
     let registered = Target::of(announcer)
         .map_err(|why| why.to_string())
         .and_then(|target| Ok((target.agent(REGISTER_TIMEOUT)?, target)))
         .and_then(|(agent, target)| {
-            register_with(&agent, &target.base, info).map_err(|e| e.to_string())
+            register_with(&agent, &target.base, &body).map_err(|e| e.to_string())
         });
     let Err(why) = registered else { return };
     debug(format_args!("could not register with an announcer, so answering to the group: {why}"));
@@ -3335,13 +3828,18 @@ fn listen(
 
         // Only an announcement expects a reply (spec 3.1).
         if truthy(message.get("announce")) {
+            static REPLYING: AtomicUsize = AtomicUsize::new(0);
+            let Some(slot) = admit(&REPLYING, MAX_REPLIES) else {
+                debug(format_args!("answering {MAX_REPLIES} announcements, so not this one"));
+                continue;
+            };
             let announcer = announcer(&address, &message);
             let socket = Arc::clone(&socket);
             let info = with_share(info);
-            if let Err(e) = thread::Builder::new()
-                .name("localsend-reply".into())
-                .spawn(move || reply(&socket, &announcer, &info))
-            {
+            if let Err(e) = thread::Builder::new().name("localsend-reply".into()).spawn(move || {
+                let _slot = slot;
+                reply(&socket, &announcer, &info)
+            }) {
                 debug(format_args!("could not start a reply: {e}"));
             }
         }
@@ -3393,8 +3891,9 @@ fn scan_subnet(peers: &Arc<Peers>, info: &DeviceInfo, timeout: Duration) {
 
     // One agent shared by the workers rather than one per probe: the Python
     // opened a connection per host too, but building a client 254 times over
-    // costs more here than the probe does.
+    // costs more here than the probe does. The body is shared the same way.
     let agent = peer_agent(timeout, None);
+    let Ok(body) = serde_json::to_vec(info) else { return };
     let next = AtomicUsize::new(0);
     // The Python joined each probe with `timeout + 1` and carried on, so the
     // scan never held anything up for longer than that. Same bound, expressed
@@ -3410,7 +3909,7 @@ fn scan_subnet(peers: &Arc<Peers>, info: &DeviceInfo, timeout: Duration) {
                 }
                 let host = &targets[index];
                 let base = format!("http://{host}:{DEFAULT_PORT}{API}");
-                if let Ok(result) = register_with(&agent, &base, info) {
+                if let Ok(result) = register_with(&agent, &base, &body) {
                     peers.add(&result, host);
                 }
             });
@@ -3503,6 +4002,10 @@ fn cmd_daemon(program: &str, argv: &[String]) -> ExitCode {
         Ok(o) => o,
         Err(e) => return e.report(program, DAEMON_FLAGS),
     };
+    // Asked before the port is bound, so a daemon refused has taken nothing.
+    if let Some(refused) = refused_run_dir() {
+        return refused;
+    }
     let peers = Arc::new(Peers::new(opts.stale));
 
     let port = match bind_api() {
@@ -3590,6 +4093,9 @@ fn cmd_discover(program: &str, argv: &[String]) -> ExitCode {
         Ok(o) => o,
         Err(e) => return e.report(program, DISCOVER_FLAGS),
     };
+    if let Some(refused) = refused_run_dir() {
+        return refused;
+    }
     let peers = Arc::new(Peers::new(opts.timeout.as_secs_f64() * 3.0));
     let info = device_info(DEFAULT_PORT);
 
@@ -3641,9 +4147,17 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
         Ok(o) => o,
         Err(e) => return e.report(program, SEND_FLAGS),
     };
+    // Read before anything else is, so a PIN file that is refused leaves no
+    // trace of a transfer.
+    let pin = match given_pin(opts.pin, opts.pin_file.as_deref()) {
+        Ok(pin) => pin,
+        Err(e) => return emit::failure(e),
+    };
+    if let Some(refused) = refused_run_dir() {
+        return refused;
+    }
 
-    let stored: Value =
-        store::read_json(cfg().peers_file()).unwrap_or_else(|| json!({"peers": []}));
+    let stored: Value = read_own_json(cfg().peers_file()).unwrap_or_else(|| json!({"peers": []}));
     let peer = stored
         .get("peers")
         .and_then(Value::as_array)
@@ -3703,7 +4217,14 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
             first_name = file_name.clone();
         }
 
-        let id = uuid4();
+        let id = match uuid4() {
+            Ok(id) => id,
+            Err(e) => {
+                return emit::failure(format!(
+                    "could not make the transfer's ids ({e}), so nothing was sent"
+                ))
+            }
+        };
         let mut meta = Map::new();
         meta.insert("id".into(), json!(id));
         meta.insert("fileName".into(), json!(file_name));
@@ -3750,7 +4271,7 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
         Err(e) => return emit::failure(format!("could not build the request: {e}")),
     };
 
-    let session = match prepare_upload(&prepare, &target.base, &body, opts.pin.as_deref()) {
+    let session = match prepare_upload(&prepare, &target.base, &body, pin.as_deref()) {
         Ok(Some(session)) => session,
         Ok(None) => {
             set_state(json!({ "state": "sent", "peer": alias, "total": 0 }));
@@ -3915,7 +4436,10 @@ impl Read for ProgressReader {
 
 /// Spec 4.3, from whichever side is running.
 fn cmd_cancel() -> ExitCode {
-    let session: Value = store::read_json(cfg().session_file()).unwrap_or_else(|| json!({}));
+    if let Some(refused) = refused_run_dir() {
+        return refused;
+    }
+    let session: Value = read_own_json(cfg().session_file()).unwrap_or_else(|| json!({}));
     let id = session.get("id").and_then(Value::as_str).unwrap_or("");
     let peer = session.get("peer");
 
@@ -3949,10 +4473,12 @@ struct Status {
 }
 
 fn cmd_status() -> ExitCode {
-    let state: Value = store::read_json(cfg().state_file()).unwrap_or_else(|| json!({}));
-    let stored: Value =
-        store::read_json(cfg().peers_file()).unwrap_or_else(|| json!({"peers": []}));
-    let port: Value = store::read_json(cfg().port_file()).unwrap_or_else(|| json!({"port": null}));
+    if let Some(refused) = refused_run_dir() {
+        return refused;
+    }
+    let state: Value = read_own_json(cfg().state_file()).unwrap_or_else(|| json!({}));
+    let stored: Value = read_own_json(cfg().peers_file()).unwrap_or_else(|| json!({"peers": []}));
+    let port: Value = read_own_json(cfg().port_file()).unwrap_or_else(|| json!({"port": null}));
 
     let port = port.get("port").cloned().unwrap_or(Value::Null);
     let share = Share::load(&cfg().share_file(), now_secs())
@@ -3989,11 +4515,18 @@ fn cmd_share(program: &str, argv: &[String]) -> ExitCode {
         Ok(o) => o,
         Err(e) => return e.report(program, SHARE_FLAGS),
     };
+    let pin = match given_pin(opts.pin, opts.pin_file.as_deref()) {
+        Ok(pin) => pin,
+        Err(e) => return emit::failure(e),
+    };
+    if let Some(refused) = refused_run_dir() {
+        return refused;
+    }
 
     // The daemon serves the share, so one that is not running would leave an
     // address that answers nothing. The port file can outlive the daemon, so
     // the port is asked as well as read.
-    let port = store::read_json::<Value>(cfg().port_file())
+    let port = read_own_json::<Value>(cfg().port_file())
         .and_then(|v| v.get("port").and_then(Value::as_u64))
         .and_then(|p| u16::try_from(p).ok());
     let answering = port.is_some_and(|p| {
@@ -4028,7 +4561,14 @@ fn cmd_share(program: &str, argv: &[String]) -> ExitCode {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| entry.clone());
 
-        let id = uuid4();
+        let id = match uuid4() {
+            Ok(id) => id,
+            Err(e) => {
+                return emit::failure(format!(
+                    "could not make the share's ids ({e}), so nothing was shared"
+                ))
+            }
+        };
         let mut meta = Map::new();
         meta.insert("id".into(), json!(id));
         meta.insert("fileName".into(), json!(file_name));
@@ -4046,11 +4586,19 @@ fn cmd_share(program: &str, argv: &[String]) -> ExitCode {
         paths.insert(id, path);
     }
 
+    let id = match uuid4() {
+        Ok(id) => id,
+        Err(e) => {
+            return emit::failure(format!(
+                "could not make the share's ids ({e}), so nothing was shared"
+            ))
+        }
+    };
     let share = Share {
-        id: uuid4(),
+        id,
         files,
         paths,
-        pin: opts.pin.unwrap_or_default(),
+        pin: pin.unwrap_or_default(),
         expires: now_secs() + (opts.minutes * 60) as i64,
     };
     if let Err(e) = store::write_json(cfg().share_file(), &share) {
@@ -4061,6 +4609,9 @@ fn cmd_share(program: &str, argv: &[String]) -> ExitCode {
 
 /// `unshare`: stop offering what `share` offered.
 fn cmd_unshare() -> ExitCode {
+    if let Some(refused) = refused_run_dir() {
+        return refused;
+    }
     match fs::remove_file(cfg().share_file()) {
         Ok(()) => emit::success_with("stopped sharing"),
         Err(e) if e.kind() == io::ErrorKind::NotFound => emit::success_with("nothing was shared"),
@@ -4372,13 +4923,28 @@ fn seconds(value: Option<String>, default: f64) -> Duration {
 struct SendArgs {
     peer: String,
     files: Vec<String>,
+    /// `--pin`'s PIN. In argv, which every account on the machine can read
+    /// for as long as the command runs, through /proc/<pid>/cmdline and so
+    /// `ps`: kept for a person at a terminal, and `pin_file` is the way that
+    /// shows it to nobody else.
     pin: Option<String>,
+    /// `--pin-file`'s path, as given: the PIN is read from it by
+    /// `read_pin_file`, once the arguments are known to be whole.
+    pin_file: Option<String>,
     checksum: bool,
 }
 
 /// What `send` accepts, without the dashes, and which of them take a value.
-const SEND_FLAGS: &[&str] = &["pin", "checksum"];
-const SEND_VALUED: &[&str] = &["pin"];
+const SEND_FLAGS: &[&str] = &["pin", "pin-file", "checksum"];
+const SEND_VALUED: &[&str] = &["pin", "pin-file"];
+
+/// What `--pin-file` with no path after it is told, by `send` and `share`.
+const PIN_FILE_EXPECTED: &str =
+    "--pin-file expects the path of a file holding the PIN, as `--pin-file PATH`";
+
+/// What `--pin` beside `--pin-file` is told: two PINs, and no saying which
+/// was meant.
+const ONE_PIN: &str = "--pin and --pin-file both give the PIN: give one of them";
 
 impl SendArgs {
     fn parse(argv: &[String]) -> Result<SendArgs, ArgError> {
@@ -4388,6 +4954,7 @@ impl SendArgs {
 
         let mut positional: Vec<String> = Vec::new();
         let mut pin = None;
+        let mut pin_file = None;
         let mut checksum = false;
 
         let mut index = 0;
@@ -4421,8 +4988,23 @@ impl SendArgs {
                 other if other.starts_with("--pin=") => {
                     pin = Some(other["--pin=".len()..].to_string());
                 }
+                // A flag is no path either, and an empty one names no file.
+                "--pin-file" => match argv.get(index + 1) {
+                    Some(value) if !value.starts_with("--") && !value.is_empty() => {
+                        pin_file = Some(value.clone());
+                        index += 1;
+                    }
+                    _ => return Err(ArgError::Usage(PIN_FILE_EXPECTED.into())),
+                },
+                other if other.starts_with("--pin-file=") => {
+                    let value = &other["--pin-file=".len()..];
+                    if value.is_empty() {
+                        return Err(ArgError::Usage(PIN_FILE_EXPECTED.into()));
+                    }
+                    pin_file = Some(value.to_string());
+                }
                 // Unreachable today -- check_options has refused every name
-                // this verb does not know, and the two it does know are
+                // this verb does not know, and the three it does know are
                 // matched above. Kept as a refusal rather than a comment
                 // because the catch-all below is exactly what made
                 // "--cheksum" a filename, and a fifth option added without a
@@ -4437,23 +5019,36 @@ impl SendArgs {
 
         if positional.len() < 2 {
             return Err(ArgError::Usage(
-                "usage: jayos-localsend send <peer> <file>... [--pin N] [--checksum]".into(),
+                "usage: jayos-localsend send <peer> <file>... [--pin N | --pin-file PATH] [--checksum]"
+                    .into(),
             ));
         }
-        Ok(SendArgs { peer: positional[0].clone(), files: positional[1..].to_vec(), pin, checksum })
+        if pin.is_some() && pin_file.is_some() {
+            return Err(ArgError::Usage(ONE_PIN.into()));
+        }
+        Ok(SendArgs {
+            peer: positional[0].clone(),
+            files: positional[1..].to_vec(),
+            pin,
+            pin_file,
+            checksum,
+        })
     }
 }
 
 #[derive(Debug, PartialEq)]
 struct ShareArgs {
     files: Vec<String>,
+    /// `--pin`'s PIN, in argv as `send`'s is, and `pin_file` the way that
+    /// is not.
     pin: Option<String>,
+    pin_file: Option<String>,
     minutes: u64,
     checksum: bool,
 }
 
-const SHARE_FLAGS: &[&str] = &["pin", "minutes", "checksum"];
-const SHARE_VALUED: &[&str] = &["pin", "minutes"];
+const SHARE_FLAGS: &[&str] = &["pin", "pin-file", "minutes", "checksum"];
+const SHARE_VALUED: &[&str] = &["pin", "pin-file", "minutes"];
 
 impl ShareArgs {
     fn parse(argv: &[String]) -> Result<ShareArgs, ArgError> {
@@ -4461,6 +5056,10 @@ impl ShareArgs {
 
         let mut files = Vec::new();
         let mut pin = None;
+        // Given at all: an empty `--pin` is a share with no PIN of its own,
+        // and beside `--pin-file` still a second answer to one question.
+        let mut pin_given = false;
+        let mut pin_file = None;
         let mut minutes = SHARE_MINUTES_DEFAULT;
         let mut checksum = false;
 
@@ -4468,25 +5067,34 @@ impl ShareArgs {
         while index < argv.len() {
             let arg = argv[index].as_str();
             // `--pin 1234` and `--pin=1234` alike, and a flag never taken as
-            // the value, as `send` learnt.
-            let mut value_of = |name: &str| -> Result<Option<String>, ArgError> {
+            // the value, as `send` learnt. `missing` is what a name with no
+            // value after it is told.
+            let mut value_of = |name: &str, missing: &str| -> Result<Option<String>, ArgError> {
                 if arg == name {
                     match argv.get(index + 1) {
                         Some(value) if !value.starts_with("--") => {
                             index += 1;
                             Ok(Some(value.clone()))
                         }
-                        _ => {
-                            Err(ArgError::Usage(format!("{name} expects a value, as `{name} 30`")))
-                        }
+                        _ => Err(ArgError::Usage(missing.to_string())),
                     }
                 } else {
                     Ok(arg.strip_prefix(&format!("{name}=")).map(str::to_string))
                 }
             };
-            if let Some(value) = value_of("--pin")? {
+            if let Some(value) = value_of("--pin", "--pin expects a value, as `--pin 30`")? {
+                pin_given = true;
                 pin = Some(value).filter(|p| !p.is_empty());
-            } else if let Some(value) = value_of("--minutes")? {
+            } else if let Some(value) = value_of("--pin-file", PIN_FILE_EXPECTED)? {
+                // An empty path names no file, where an empty `--pin` is a
+                // share with no PIN of its own.
+                if value.is_empty() {
+                    return Err(ArgError::Usage(PIN_FILE_EXPECTED.into()));
+                }
+                pin_file = Some(value);
+            } else if let Some(value) =
+                value_of("--minutes", "--minutes expects a value, as `--minutes 30`")?
+            {
                 minutes = match value.parse::<u64>() {
                     Ok(m) if (1..=SHARE_MINUTES_MAX).contains(&m) => m,
                     _ => {
@@ -4508,12 +5116,112 @@ impl ShareArgs {
 
         if files.is_empty() {
             return Err(ArgError::Usage(
-                "usage: jayos-localsend share <file>... [--pin N] [--minutes M] [--checksum]"
+                "usage: jayos-localsend share <file>... [--pin N | --pin-file PATH] [--minutes M] \
+                 [--checksum]"
                     .into(),
             ));
         }
-        Ok(ShareArgs { files, pin, minutes, checksum })
+        if pin_given && pin_file.is_some() {
+            return Err(ArgError::Usage(ONE_PIN.into()));
+        }
+        Ok(ShareArgs { files, pin, pin_file, minutes, checksum })
     }
+}
+
+/// The most a PIN file may hold, a line break included: far past any PIN a
+/// person types into a phone, and a bound on what a path given by mistake
+/// can have read into memory.
+const PIN_FILE_MAX: u64 = 256;
+
+/// The PIN `--pin` gave, or else the one in the file `--pin-file` names.
+///
+/// The parsers have refused both at once, so at most one is here.
+fn given_pin(pin: Option<String>, pin_file: Option<&str>) -> Result<Option<String>, String> {
+    match pin_file {
+        Some(path) => read_pin_file(&expanduser(path)).map(Some),
+        None => Ok(pin),
+    }
+}
+
+/// The PIN in `path`: its one line, without the line break that ends it.
+///
+/// WHY A FILE. `--pin N` puts the PIN in argv, and argv is every account's to
+/// read while the command runs -- /proc/<pid>/cmdline is world-readable, which
+/// is how `ps` shows it. A share's PIN is what keeps its files from anybody
+/// else on the network, and a send's is the receiver's, so either is worth
+/// keeping from the machine's other accounts too. The environment would hide
+/// it as well, but the one variable this program reads for a PIN,
+/// LOCALSEND_PIN, is the PIN receiving asks of senders: read by `send`, it
+/// would go to every peer sent to.
+///
+/// WHY HELD TO THESE. A file of another account's would be a PIN somebody
+/// else chose: for a share, the PIN that opens it to them. One other accounts
+/// can read or write is the argv it replaces, or that choice again. So the
+/// file has to be a regular one, reached through no link at its own name,
+/// owned by the effective uid and closed to its group and to others -- 0600
+/// or less, as ssh holds a private key. A FIFO is refused as it is opened,
+/// without waiting for a writer, as a device is, and the file is read to the
+/// bound above, as text, and as one line: a file of several is not a PIN
+/// file, whatever its first line holds.
+fn read_pin_file(path: &Path) -> Result<String, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let shown = path.display();
+
+    // O_NOFOLLOW refuses a link at the file's own name; O_NONBLOCK opens a
+    // FIFO at once rather than waiting for something to write to it, and it
+    // is then refused as no regular file. std opens with O_CLOEXEC already.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => format!(
+                "the PIN file {shown} is a link, and a PIN is read only from a file of this \
+                 account's own, never through a link"
+            ),
+            _ => format!("could not read the PIN file {shown}: {e}"),
+        })?;
+    // Asked of the file opened, not of the path, which could be swapped
+    // between the two.
+    let meta = file.metadata().map_err(|e| format!("could not read the PIN file {shown}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("the PIN file {shown} is not a file"));
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(format!(
+            "the PIN file {shown} belongs to uid {}, not to this account, so its PIN was not used",
+            meta.uid()
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(format!(
+            "the PIN file {shown} is open to other accounts (mode {:04o}), so its PIN was not \
+             used: `chmod 600 {shown}` keeps it to this account",
+            meta.mode() & 0o7777
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    file.take(PIN_FILE_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("could not read the PIN file {shown}: {e}"))?;
+    if bytes.len() as u64 > PIN_FILE_MAX {
+        return Err(format!("the PIN file {shown} holds more than {PIN_FILE_MAX} bytes"));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| format!("the PIN file {shown} is not text"))?;
+    let line = text.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t)).unwrap_or(&text);
+    if line.is_empty() {
+        return Err(format!("the PIN file {shown} holds no PIN"));
+    }
+    if line.chars().any(char::is_control) {
+        return Err(format!(
+            "the PIN file {shown} holds more than one line, or a control character, so it was not \
+             read as a PIN"
+        ));
+    }
+    Ok(line.to_string())
 }
 
 /// The value of `--name value`, `--name=value` or `-t value`.
@@ -4625,28 +5333,22 @@ fn cmd_port_free(program: &str, rest: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
+    // The socket, bound, is dropped with the answer: `_` binds nothing.
     match reuseaddr_bind(port) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
 }
 
-/// Bind with SO_REUSEADDR and drop it again.
+/// Bind with SO_REUSEADDR, and hand the bound socket back to be dropped.
 ///
 /// std's TcpListener::bind does not set SO_REUSEADDR on Linux, so this goes
-/// through libc for the one option that matters. The listener is closed as
+/// through libc for the one option that matters. The caller closes it as
 /// soon as the answer is known -- holding it would make the port unavailable
-/// to the daemon this is being asked on behalf of.
-fn reuseaddr_bind(port: u16) -> std::io::Result<()> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
-    // SAFETY: a plain socket(2) call; the fd is immediately wrapped in an
-    // OwnedFd so it is closed on every path out of this function.
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+/// to the daemon this is being asked on behalf of -- and it is handed back,
+/// rather than closed here, so that a test can ask what it was made as.
+fn reuseaddr_bind(port: u16) -> std::io::Result<OwnedFd> {
+    let owned = inet_socket(libc::SOCK_STREAM, 0)?;
 
     let on: libc::c_int = 1;
     // SAFETY: `on` outlives the call and its size is passed correctly.
@@ -4680,7 +5382,7 @@ fn reuseaddr_bind(port: u16) -> std::io::Result<()> {
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(())
+    Ok(owned)
 }
 
 #[cfg(test)]
@@ -4940,13 +5642,14 @@ mod tests {
     fn the_connection_cap_holds_and_a_finished_handler_gives_its_slot_back() {
         let live = AtomicUsize::new(0);
 
-        let mut held: Vec<ConnectionSlot<'_>> =
-            (0..MAX_CONNECTIONS).map(|_| admit(&live).expect("under the cap")).collect();
+        let mut held: Vec<Slot<'_>> = (0..MAX_CONNECTIONS)
+            .map(|_| admit(&live, MAX_CONNECTIONS).expect("under the cap"))
+            .collect();
         assert_eq!(live.load(Ordering::SeqCst), MAX_CONNECTIONS);
 
         // What was unbounded: before the cap, this was another thread, and so
         // was the ten-thousandth.
-        assert!(admit(&live).is_none(), "the cap refuses the next connection");
+        assert!(admit(&live, MAX_CONNECTIONS).is_none(), "the cap refuses the next connection");
         assert_eq!(
             live.load(Ordering::SeqCst),
             MAX_CONNECTIONS,
@@ -4958,7 +5661,7 @@ mod tests {
         // failure that would otherwise wedge the daemon shut for good.
         held.pop();
         assert_eq!(live.load(Ordering::SeqCst), MAX_CONNECTIONS - 1);
-        let recovered = admit(&live);
+        let recovered = admit(&live, MAX_CONNECTIONS);
         assert!(recovered.is_some(), "and the freed slot is handed out again");
 
         drop(recovered);
@@ -4968,7 +5671,7 @@ mod tests {
 
     #[test]
     fn a_cancel_from_another_address_is_not_this_senders_cancel() {
-        let session = Session::new("phone", Ordered::default(), "10.0.0.2");
+        let session = Session::new("phone", Ordered::default(), "10.0.0.2").expect("a session");
         let id = session.id.clone();
 
         assert!(
@@ -4993,8 +5696,134 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_is_this_sessions_with_this_files_token_from_this_address() {
+        let mut files = Ordered::default();
+        files.push("one".into(), json!({"fileName": "a.txt", "size": 1}));
+        files.push("two".into(), json!({"fileName": "b.txt", "size": 1}));
+        let session = Session::new("phone", files, "10.0.0.2").expect("a session");
+        let id = session.id.clone();
+        let token = |file: &str| {
+            session.tokens.get(file).and_then(Value::as_str).unwrap_or_default().to_string()
+        };
+        let (one, two) = (token("one"), token("two"));
+        let allowed = |id: &str, file: &str, token: &str, from: &str| {
+            upload_authorised(&session, id, file, token, from)
+        };
+
+        assert!(allowed(&id, "one", &one, "10.0.0.2"), "the sender, with the file's own token");
+        assert!(!allowed(&id, "one", &two, "10.0.0.2"), "another file's token is not this one's");
+        assert!(!allowed(&id, "three", &one, "10.0.0.2"), "nor is a file the session never held");
+        assert!(!allowed(&id, "three", "", "10.0.0.2"), "whose token is no empty one");
+        assert!(!allowed("another", "one", &one, "10.0.0.2"), "another session's");
+        assert!(!allowed(&id, "one", &one, "10.0.0.9"), "the right token from another address");
+        assert!(!allowed(&id, "one", &one[..35], "10.0.0.2"), "a token cut short");
+        assert!(!allowed(&id, "one", &format!("{one}0"), "10.0.0.2"), "or one too long");
+    }
+
+    /// The guesses at `secret` that a comparison stopping early refuses
+    /// sooner: one wrong in its first byte, one in its last, a prefix of it,
+    /// and one a byte too long. `secret` is ASCII, so a byte flipped is text.
+    fn guesses_at(secret: &str) -> Vec<(&'static str, String)> {
+        let flipped = |at: usize| {
+            let mut bytes = secret.as_bytes().to_vec();
+            bytes[at] ^= 1;
+            String::from_utf8(bytes).expect("an ASCII secret stays text")
+        };
+        vec![
+            ("the first byte wrong", flipped(0)),
+            ("the last byte wrong", flipped(secret.len() - 1)),
+            ("a prefix", secret[..8].to_string()),
+            ("a byte too many", format!("{secret}a")),
+        ]
+    }
+
+    /// Whether `check` takes as long to refuse each of `guesses`: `Err`,
+    /// with each guess's time, where one took less than a quarter of
+    /// another's.
+    ///
+    /// The secrets guessed at are made a mebibyte long, so that where a
+    /// comparison stopped shows in its time over everything else a check
+    /// does: `==` stops at the first byte that differs, and at once for a
+    /// length that differs. At a sixteenth of this length, `==` reading the
+    /// whole of a secret was not four times slower than `==` stopping at
+    /// once, and went unseen; over a mebibyte it is many times slower. The fastest of many rounds for
+    /// each guess, each guess once a round, so that a pause or a change of
+    /// clock speed counts against no guess alone. A comparison that reads
+    /// every byte takes the same time over each guess; one that stops early
+    /// takes a small fraction of it over some.
+    fn refused_in_one_time(
+        guesses: &[(&str, String)],
+        check: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        let mut fastest = vec![Duration::MAX; guesses.len()];
+        for _ in 0..8 {
+            for (slot, (_, guess)) in fastest.iter_mut().zip(guesses) {
+                let start = Instant::now();
+                assert!(!std::hint::black_box(check(std::hint::black_box(guess))), "refused");
+                *slot = (*slot).min(start.elapsed());
+            }
+        }
+        let least = fastest.iter().min().copied().unwrap_or_default();
+        let most = fastest.iter().max().copied().unwrap_or_default();
+        if most < least * 4 {
+            return Ok(());
+        }
+        let times: Vec<String> = guesses
+            .iter()
+            .zip(fastest)
+            .map(|((what, _), took)| format!("{what}: {took:?}"))
+            .collect();
+        Err(times.join(", "))
+    }
+
+    #[test]
+    fn an_uploads_token_and_session_take_as_long_to_refuse_wherever_they_differ() {
+        let long = "a".repeat(1 << 20);
+        let held = |id: &str, token: &str| {
+            let mut files = Ordered::default();
+            files.push("one".into(), json!({"fileName": "a.txt", "size": 1}));
+            let mut session = Session::new("phone", files, "10.0.0.2").expect("a session");
+            session.id = id.to_string();
+            session.tokens = Ordered(vec![("one".into(), json!(token))]);
+            session
+        };
+        // One secret long at a time, the other short: both are compared on
+        // every call, and a long one beside would hide how the short one was.
+        let short = "s".repeat(36);
+        let session = held(&short, &long);
+        assert!(upload_authorised(&session, &short, "one", &long, "10.0.0.2"));
+        refused_in_one_time(&guesses_at(&long), |token| {
+            upload_authorised(&session, &short, "one", token, "10.0.0.2")
+        })
+        .expect("an upload's token, compared byte for byte");
+
+        // And the two compared whichever is wrong: a wrong session beside the
+        // right token takes as long to refuse as the right one beside a wrong
+        // token, where `&&` would skip the token's comparison.
+        let wrong_session = format!("t{}", &short[1..]);
+        let wrong_token = format!("b{}", &long[1..]);
+        let cases = [("a wrong session", "session".to_string()), ("a wrong token", "token".into())];
+        refused_in_one_time(&cases, |which| {
+            let (id, token) = match which {
+                "session" => (wrong_session.as_str(), long.as_str()),
+                _ => (short.as_str(), wrong_token.as_str()),
+            };
+            upload_authorised(&session, id, "one", token, "10.0.0.2")
+        })
+        .expect("both secrets compared on every call");
+
+        let session = held(&long, &short);
+        refused_in_one_time(&guesses_at(&long), |id| {
+            upload_authorised(&session, id, "one", &short, "10.0.0.2")
+        })
+        .expect("an upload's session, compared byte for byte");
+        refused_in_one_time(&guesses_at(&long), |id| cancel_authorised(&session, id, "10.0.0.2"))
+            .expect("a cancel's session, compared byte for byte");
+    }
+
+    #[test]
     fn a_session_whose_sender_went_silent_gives_the_slot_up() {
-        let session = Session::new("phone", Ordered::default(), "10.0.0.2");
+        let session = Session::new("phone", Ordered::default(), "10.0.0.2").expect("a session");
         let start = Instant::now();
         assert!(!session.abandoned(start), "a session that just started is not abandoned");
         assert!(
@@ -5114,6 +5943,14 @@ mod tests {
     }
 
     #[test]
+    fn the_log_names_a_request_by_its_path_and_never_its_query() {
+        let asked = request("/api/localsend/v2/upload?sessionId=s-1&fileId=f-1&token=t-1#x");
+        assert_eq!(asked.logged(), "POST /api/localsend/v2/upload");
+        let asked = request("/api/localsend/v2/prepare-upload?pin=2468");
+        assert_eq!(asked.logged(), "POST /api/localsend/v2/prepare-upload", "nor the PIN");
+    }
+
+    #[test]
     fn percent_and_plus_are_decoded() {
         assert_eq!(percent_decode("a%20b"), "a b");
         assert_eq!(percent_decode("a+b"), "a b");
@@ -5178,6 +6015,33 @@ mod tests {
             Some("last.txt")
         );
         assert_eq!(files.values().map(|f| as_int(f.get("size"))).sum::<i64>(), 3);
+    }
+
+    #[test]
+    fn a_file_named_twice_is_a_body_refused() {
+        let body = r#"{"info":{"alias":"phone"},"files":{
+            "a":{"fileName":"one.txt","size":1},
+            "a":{"fileName":"two.txt","size":1}}}"#;
+        assert!(serde_json::from_str::<PrepareBody>(body).is_err(), "one id, two files");
+        assert!(
+            serde_json::from_str::<SessionAccepted>(
+                r#"{"sessionId":"s","files":{"a":"1","a":"2"}}"#
+            )
+            .is_err(),
+            "nor a reply granting one file two tokens"
+        );
+        let cased = r#"{"files":{"a":{"size":1},"A":{"size":1}}}"#;
+        assert_eq!(
+            serde_json::from_str::<PrepareBody>(cased).expect("parses").files.map(|f| f.len()),
+            Some(2),
+            "ids differing in case are two ids"
+        );
+
+        // Over a socket, as a sender sends it: 400, as any body that cannot be
+        // read, and before anything is asked of the person.
+        let port = serving(server_with(PathBuf::from("/nonexistent"), ""));
+        let (code, _, answer) = http(port, "POST", &format!("{API}/prepare-upload"), body);
+        assert_eq!((code, json_of(&answer)), (400, json!({"message": "Invalid body"})));
     }
 
     #[test]
@@ -5280,7 +6144,7 @@ mod tests {
         files.push("one".into(), json!({"fileName": "a.txt", "size": 10}));
         files.push("two".into(), json!({"fileName": "b.txt", "size": 30}));
 
-        let session = Session::new("phone", files, "10.0.0.2");
+        let session = Session::new("phone", files, "10.0.0.2").expect("a session");
         assert_eq!(session.tokens.len(), 2);
         assert_eq!(session.total_bytes, 40);
         let first = session.tokens.get("one").and_then(Value::as_str).unwrap_or("");
@@ -5290,26 +6154,119 @@ mod tests {
     }
 
     #[test]
+    fn the_bytes_offered_are_never_fewer_than_one_file_may_bring() {
+        let offered = |sizes: &[i64]| {
+            let mut files = Ordered::default();
+            for (index, size) in sizes.iter().enumerate() {
+                files.push(format!("f{index}"), json!({"fileName": "f", "size": size}));
+            }
+            offered_bytes(&files)
+        };
+        assert_eq!(offered(&[10, 30]), 40);
+        assert_eq!(offered(&[]), 0);
+        assert_eq!(offered(&[-5]), 0, "a negative size is none");
+        assert_eq!(
+            offered(&[i64::MAX, 12 - i64::MAX]),
+            i64::MAX,
+            "and takes nothing off another's, which shown as twelve bytes could then be sent whole"
+        );
+        assert_eq!(offered(&[i64::MAX, i64::MAX, 3]), i64::MAX, "saturated, never wrapped round");
+    }
+
+    #[test]
+    fn each_file_is_taken_once_and_not_while_it_is_arriving() {
+        let mut files = Ordered::default();
+        files.push("one".into(), json!({"fileName": "a.txt", "size": 10}));
+        files.push("two".into(), json!({"fileName": "b.txt", "size": 30}));
+        let session = Session::new("phone", files, "10.0.0.2").expect("a session");
+
+        let first = session.begin_upload("one").expect("a file's first upload");
+        assert!(session.begin_upload("one").is_none(), "and no second beside it");
+        drop(first);
+        let again = session.begin_upload("one").expect("given back by an upload that failed");
+        assert!(!again.arrived(10), "one file of two");
+        assert!(session.begin_upload("one").is_none(), "a file that arrived is never taken again");
+        let other = session.begin_upload("two").expect("the other file");
+        assert!(other.arrived(30), "and with it, every file");
+        assert_eq!(lock(&session.progress).done_bytes, 40, "each file's bytes counted once");
+        assert!(lock(&session.progress).uploading.is_empty(), "nothing left under way");
+    }
+
+    #[test]
     fn progress_is_a_percentage_that_cannot_exceed_a_hundred() {
         let mut files = Ordered::default();
         files.push("one".into(), json!({"fileName": "a.txt", "size": 200}));
-        let session = Session::new("phone", files, "10.0.0.2");
+        let session = Session::new("phone", files, "10.0.0.2").expect("a session");
         assert_eq!(session.percent(0), 0);
         assert_eq!(session.percent(100), 50);
         assert_eq!(session.percent(200), 100);
         assert_eq!(session.percent(4000), 100);
 
-        let empty = Session::new("phone", Ordered::default(), "10.0.0.2");
+        let empty = Session::new("phone", Ordered::default(), "10.0.0.2").expect("a session");
         assert_eq!(empty.percent(50), 0, "no bytes means no division");
     }
 
     #[test]
     fn a_uuid_looks_like_one() {
-        let id = uuid4();
+        let id = uuid4().expect("the kernel's generator");
         assert_eq!(id.len(), 36);
         assert_eq!(id.as_bytes()[14], b'4', "version 4");
         assert!(matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b'), "variant bits");
-        assert_ne!(uuid4(), uuid4());
+        assert_ne!(uuid4().ok(), uuid4().ok());
+    }
+
+    thread_local! {
+        /// The getrandom call on this thread that answers ENOSYS, as a kernel
+        /// without the call would: `Some(n)`, the one `n` calls from now,
+        /// every other answering. The one way a test can have the kernel's
+        /// generator fail, and fail at the call it chooses.
+        pub(super) static FAILING_GETRANDOM: std::cell::Cell<Option<u32>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn the_kernels_generator_fills_whatever_it_is_asked_for() {
+        // A mebibyte, past the 256 bytes getrandom promises to answer whole
+        // in one call: however many calls it takes, all of it is filled.
+        let mut one = vec![0u8; 1 << 20];
+        let mut two = vec![0u8; 1 << 20];
+        random_bytes(&mut one).expect("a mebibyte");
+        random_bytes(&mut two).expect("and another");
+        assert_ne!(one, two, "two draws differ");
+        assert!(one[one.len() - 4096..].iter().any(|b| *b != 0), "filled to its end");
+    }
+
+    #[test]
+    fn where_the_kernels_generator_fails_no_token_is_made() {
+        // What the test needs made, made while the generator answers.
+        let dir = scratch("no-random");
+        let server = server_with(dir.join("share.json"), "");
+        let share = share_of(&dir, &[("a", b"a")], "", now_secs() + 60);
+        let failing = |call: u32| FAILING_GETRANDOM.with(|next| next.set(Some(call)));
+        let two = || {
+            let mut files = Ordered::default();
+            files.push("one".into(), json!({"fileName": "a.txt", "size": 1}));
+            files.push("two".into(), json!({"fileName": "b.txt", "size": 1}));
+            files
+        };
+
+        failing(0);
+        let refused = uuid4().expect_err("no id from anything but the generator");
+        assert_eq!(refused.raw_os_error(), Some(libc::ENOSYS), "its own error, said");
+        assert!(uuid4().is_ok(), "and one again once the generator answers");
+
+        // A session makes a token for each file, then its id: whichever of
+        // the three cannot be made, there is no session.
+        for call in 0..3 {
+            failing(call);
+            assert!(Session::new("phone", two(), "10.0.0.2").is_err(), "call {call} failing");
+        }
+        assert!(Session::new("phone", two(), "10.0.0.2").is_ok(), "and one with none failing");
+
+        failing(0);
+        assert!(server.download_session(&share, "10.0.0.2", None).is_err(), "no download's");
+        assert!(lock(&server.downloads).is_empty(), "and nothing kept in its place");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // ── the command line ─────────────────────────────────────────────────────
@@ -5445,6 +6402,119 @@ mod tests {
     }
 
     #[test]
+    fn a_pin_file_is_named_by_its_path_and_never_beside_a_pin() {
+        // Both spellings, for both verbs, and the PIN itself nowhere in argv.
+        let sent =
+            SendArgs::parse(&args(&["phone", "a.txt", "--pin-file", "~/pin"])).expect("parses");
+        assert_eq!((sent.pin, sent.pin_file.as_deref()), (None, Some("~/pin")));
+        let joined =
+            SendArgs::parse(&args(&["--pin-file=/run/pin", "phone", "a.txt"])).expect("parses");
+        assert_eq!((joined.peer.as_str(), joined.pin_file.as_deref()), ("phone", Some("/run/pin")));
+        let shared = ShareArgs::parse(&args(&["a.txt", "--pin-file", "p"])).expect("parses");
+        assert_eq!((shared.pin, shared.pin_file.as_deref()), (None, Some("p")));
+        assert_eq!(
+            ShareArgs::parse(&args(&["--pin-file=p", "a.txt"]))
+                .expect("parses")
+                .pin_file
+                .as_deref(),
+            Some("p")
+        );
+
+        // A path is what it takes: not a flag, not nothing.
+        let expected = ArgError::Usage(PIN_FILE_EXPECTED.into());
+        for argv in [
+            &["phone", "f", "--pin-file"][..],
+            &["phone", "f", "--pin-file", "--checksum"],
+            &["phone", "f", "--pin-file="],
+            &["phone", "f", "--pin-file", ""],
+        ] {
+            assert_eq!(SendArgs::parse(&args(argv)).unwrap_err(), expected, "send {argv:?}");
+        }
+        for argv in
+            [&["f", "--pin-file"][..], &["f", "--pin-file", "--checksum"], &["f", "--pin-file="]]
+        {
+            assert_eq!(ShareArgs::parse(&args(argv)).unwrap_err(), expected, "share {argv:?}");
+        }
+
+        // Two PINs are refused, in either order, an empty --pin among them.
+        let one = ArgError::Usage(ONE_PIN.into());
+        for argv in [
+            &["phone", "f", "--pin", "1", "--pin-file", "p"][..],
+            &["--pin-file=p", "phone", "f", "--pin=1"],
+            &["phone", "f", "--pin=", "--pin-file", "p"],
+        ] {
+            assert_eq!(SendArgs::parse(&args(argv)).unwrap_err(), one, "send {argv:?}");
+        }
+        for argv in [&["f", "--pin", "1", "--pin-file", "p"][..], &["f", "--pin-file=p", "--pin="]]
+        {
+            assert_eq!(ShareArgs::parse(&args(argv)).unwrap_err(), one, "share {argv:?}");
+        }
+    }
+
+    #[test]
+    fn a_pin_is_read_from_a_file_of_this_accounts_own_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("pin-file");
+        let file = |name: &str, bytes: &[u8], mode: u32| {
+            let path = dir.join(name);
+            fs::write(&path, bytes).expect("a PIN file");
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("its mode");
+            path
+        };
+
+        // Its one line, as `echo` and an editor end it, and as `printf` leaves it.
+        assert_eq!(read_pin_file(&file("lf", b"2468\n", 0o600)), Ok("2468".to_string()));
+        assert_eq!(read_pin_file(&file("crlf", b"2468\r\n", 0o600)), Ok("2468".to_string()));
+        assert_eq!(read_pin_file(&file("bare", b"24 68", 0o400)), Ok("24 68".to_string()));
+
+        // Open to anybody else, it is argv again, or another account's choice.
+        for mode in [0o644, 0o640, 0o604, 0o620, 0o602] {
+            let refused = read_pin_file(&file("open", b"2468\n", mode)).unwrap_err();
+            assert!(refused.contains("open to other accounts"), "{mode:o}: {refused}");
+        }
+        // Not a PIN: nothing, several lines, a control character, too much, not text.
+        let long = [b'7'; PIN_FILE_MAX as usize + 1];
+        for (bytes, why) in [
+            (&b""[..], "holds no PIN"),
+            (&b"\n"[..], "holds no PIN"),
+            (&b"2468\n1357\n"[..], "more than one line"),
+            (&b"24\x1b68"[..], "control character"),
+            (&long[..], "more than 256 bytes"),
+            (&b"\xff\xfe"[..], "not text"),
+        ] {
+            let refused = read_pin_file(&file("odd", bytes, 0o600)).unwrap_err();
+            assert!(refused.contains(why), "{bytes:?}: {refused}");
+        }
+
+        // A link at its name is refused, though it leads to a good file.
+        let good = file("good", b"2468\n", 0o600);
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&good, &link).expect("a link");
+        assert!(read_pin_file(&link).unwrap_err().contains("is a link"));
+        assert!(read_pin_file(&dir).unwrap_err().contains("is not a file"), "a directory");
+        assert!(read_pin_file(&dir.join("absent")).unwrap_err().contains("could not read"));
+
+        // A FIFO answers at once, rather than waiting for somebody to write.
+        let fifo = dir.join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("a C path");
+        // SAFETY: `name` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "a FIFO");
+        let (tell, heard) = std::sync::mpsc::channel();
+        thread::spawn(move || tell.send(read_pin_file(&fifo)));
+        let answer = heard.recv_timeout(Duration::from_secs(5)).expect("an answer, not a wait");
+        assert!(answer.unwrap_err().contains("is not a file"));
+
+        // Another account's file: made only where this test may give one away.
+        let theirs = file("theirs", b"2468\n", 0o600);
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let other = unsafe { libc::geteuid() }.wrapping_add(1);
+        if std::os::unix::fs::chown(&theirs, Some(other), None).is_ok() {
+            assert!(read_pin_file(&theirs).unwrap_err().contains("not to this account"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_bare_double_dash_separates_rather_than_becoming_the_peer() {
         // cli.rs has a test asserting this line keeps working. This is the
         // parser that actually reads it, and it was taking "--" as the peer
@@ -5518,6 +6588,19 @@ mod tests {
     }
 
     // ── odds and ends ────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_sockets_made_through_libc_are_closed_across_an_exec() {
+        let closed_on_exec = |fd: &OwnedFd| {
+            // SAFETY: F_GETFD over a descriptor this test owns, with no pointer.
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+            flags >= 0 && flags & libc::FD_CLOEXEC != 0
+        };
+        let udp = inet_socket(libc::SOCK_DGRAM, libc::IPPROTO_UDP).expect("a UDP socket");
+        assert!(closed_on_exec(&udp), "the multicast group's kind");
+        let bound = reuseaddr_bind(0).expect("a port of the kernel's choosing");
+        assert!(closed_on_exec(&bound), "and port-free's, bound");
+    }
 
     #[test]
     fn the_fingerprint_is_stable_across_calls() {
@@ -5631,6 +6714,119 @@ mod tests {
     }
 
     #[test]
+    fn the_runtime_directory_is_this_accounts_own_and_closed_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("run-dir");
+        let made = |name: &str, mode: u32| {
+            let path = dir.join(name);
+            fs::create_dir(&path).expect("a directory");
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("its mode");
+            path
+        };
+        let mode_of = |path: &Path| {
+            fs::symlink_metadata(path).map(|meta| meta.permissions().mode() & 0o7777).ok()
+        };
+
+        // Its owner's alone already: used as it is, and nothing said.
+        let private = made("private", 0o700);
+        assert_eq!(own_run_dir(&private), Ok(None));
+        assert_eq!(mode_of(&private), Some(0o700));
+
+        // Open to others in any way -- writes, reads or a way through, the
+        // sticky bit /tmp has or not -- and its own: made 0700, the mode it
+        // had handed back to be said, and used.
+        for mode in [0o777, 0o770, 0o720, 0o707, 0o702, 0o755, 0o711, 0o1777, 0o3770] {
+            let open = made(&format!("open-{mode:o}"), mode);
+            assert_eq!(own_run_dir(&open), Ok(Some(mode)), "{mode:o}");
+            assert_eq!(mode_of(&open), Some(0o700), "{mode:o} made 0700");
+            assert_eq!(own_run_dir(&open), Ok(None), "and nothing to say the next time");
+        }
+
+        // A link to a directory of its own that is open: refused, and what it
+        // leads to left as it was, not closed through the link.
+        let target = made("target", 0o777);
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("a link");
+        assert!(own_run_dir(&link).unwrap_err().contains("is a link, not a directory"));
+        assert_eq!(mode_of(&target), Some(0o777), "not followed");
+        // And where the name was a directory when it was asked of and is a
+        // link by the time it is opened, which is the descriptor's half alone.
+        assert!(close_to_others(&link).unwrap_err().contains("is a link, or not a directory"));
+        assert_eq!(mode_of(&target), Some(0o777), "nor followed there");
+        fs::write(dir.join("file"), b"").expect("a file");
+        assert!(own_run_dir(&dir.join("file")).unwrap_err().contains("is not a directory"));
+        assert!(own_run_dir(&dir.join("absent")).unwrap_err().contains("is missing"));
+
+        // Another account's, however open: refused, and left as it was. Made
+        // only where this test may give one away.
+        let theirs = made("theirs", 0o777);
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let other = unsafe { libc::geteuid() }.wrapping_add(1);
+        if std::os::unix::fs::chown(&theirs, Some(other), None).is_ok() {
+            let refused = own_run_dir(&theirs).unwrap_err();
+            assert!(refused.contains(&format!("belongs to uid {other}")), "{refused}");
+            assert_eq!(mode_of(&theirs), Some(0o777), "another account's mode is not this one's");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_runtime_file_is_read_only_where_it_is_this_accounts_own() {
+        let dir = scratch("read-own");
+        let file = |name: &str, text: &str| {
+            let path = dir.join(name);
+            fs::write(&path, text).expect("a file");
+            path
+        };
+
+        // Its own, as this program and the island write them, and nothing
+        // for nothing there.
+        let state = file("state.json", r#"{"state":"sent"}"#);
+        assert_eq!(read_own(&state).as_deref(), Some(r#"{"state":"sent"}"#));
+        assert_eq!(read_own_json::<Value>(&state), Some(json!({"state": "sent"})));
+        assert_eq!(read_own(dir.join("absent")), None);
+
+        // A link at the name is not followed, though what it leads to is this
+        // account's own: a decision of "accept", and a share that names files.
+        let accept = file("accept", "accept");
+        std::os::unix::fs::symlink(&accept, dir.join("decision")).expect("a link");
+        assert_eq!(read_own(dir.join("decision")), None, "a decision through a link");
+        let shared = scratch("read-own-share");
+        share_of(&shared, &[("a.txt", b"a")], "", now_secs() + 60);
+        assert!(Share::load(&shared.join("share.json"), now_secs()).is_some(), "the share itself");
+        std::os::unix::fs::symlink(shared.join("share.json"), dir.join("share.json"))
+            .expect("a link");
+        assert!(Share::load(&dir.join("share.json"), now_secs()).is_none(), "and through a link");
+
+        // A directory, and a FIFO, answered at once rather than waited on.
+        fs::create_dir(dir.join("peers.json")).expect("a directory");
+        assert_eq!(read_own(dir.join("peers.json")), None, "a directory");
+        let fifo = dir.join("port.json");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("a C path");
+        // SAFETY: `name` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "a FIFO");
+        let (tell, heard) = std::sync::mpsc::channel();
+        thread::spawn(move || tell.send(read_own(&fifo)));
+        assert_eq!(
+            heard.recv_timeout(Duration::from_secs(5)).expect("an answer, not a wait"),
+            None
+        );
+
+        // Another account's, though it holds a share: made only where this
+        // test may give one away.
+        let theirs = dir.join("session");
+        fs::copy(shared.join("share.json"), &theirs).expect("a copy");
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let other = unsafe { libc::geteuid() }.wrapping_add(1);
+        if std::os::unix::fs::chown(&theirs, Some(other), None).is_ok() {
+            assert_eq!(read_own(&theirs), None, "another account's");
+            assert!(Share::load(&theirs, now_secs()).is_none(), "and no share from it");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&shared);
+    }
+
+    #[test]
     fn the_status_shape_is_the_one_the_shell_reads() {
         let status = Status {
             state: json!({"state": "pending"}),
@@ -5680,7 +6876,13 @@ mod tests {
             );
             paths.insert(id, path);
         }
-        let share = Share { id: uuid4(), files: ordered, paths, pin: pin.to_string(), expires };
+        let share = Share {
+            id: uuid4().expect("an id"),
+            files: ordered,
+            paths,
+            pin: pin.to_string(),
+            expires,
+        };
         store::write_json(dir.join("share.json"), &share).expect("the share recorded");
         share
     }
@@ -5743,25 +6945,25 @@ mod tests {
         let server = server_with(dir.join("share.json"), "");
         let share = share_of(&dir, &[("a", b"a")], "", now_secs() + 60);
 
-        let one = server.download_session(&share, "10.0.0.2", None);
+        let one = server.download_session(&share, "10.0.0.2", None).expect("a session");
         assert_eq!(
-            server.download_session(&share, "10.0.0.2", Some(&one)),
+            server.download_session(&share, "10.0.0.2", Some(&one)).expect("a session"),
             one,
             "a refresh keeps it"
         );
         assert_eq!(
-            server.download_session(&share, "10.0.0.2", None),
+            server.download_session(&share, "10.0.0.2", None).expect("a session"),
             one,
             "and so does the page again"
         );
-        let other = server.download_session(&share, "10.0.0.3", Some(&one));
+        let other = server.download_session(&share, "10.0.0.3", Some(&one)).expect("a session");
         assert_ne!(other, one, "another address cannot take this one's session by naming it");
         assert!(server.may_download(&share, "10.0.0.2", &one));
         assert!(!server.may_download(&share, "10.0.0.3", &one), "nor download with it");
         assert!(!server.may_download(&share, "10.0.0.2", "made-up"));
 
         let next = share_of(&dir, &[("b", b"b")], "", now_secs() + 60);
-        let _ = server.download_session(&next, "10.0.0.9", None);
+        let _ = server.download_session(&next, "10.0.0.9", None).expect("a session");
         assert!(
             !server.may_download(&share, "10.0.0.2", &one),
             "an earlier share's links reach nothing"
@@ -5769,7 +6971,9 @@ mod tests {
         assert_eq!(lock(&server.downloads).len(), 1, "and its sessions are gone");
 
         for n in 0..MAX_DOWNLOAD_SESSIONS + 10 {
-            let _ = server.download_session(&next, &format!("10.1.{}.{}", n / 250, n % 250), None);
+            let _ = server
+                .download_session(&next, &format!("10.1.{}.{}", n / 250, n % 250), None)
+                .expect("a session");
         }
         assert_eq!(lock(&server.downloads).len(), MAX_DOWNLOAD_SESSIONS, "bounded");
     }
@@ -5838,6 +7042,7 @@ mod tests {
             ShareArgs {
                 files: vec!["a.txt".into(), "b.txt".into()],
                 pin: Some("1234".into()),
+                pin_file: None,
                 minutes: 5,
                 checksum: false
             }
@@ -6023,6 +7228,8 @@ mod tests {
         /// connection that resumes an earlier session is not shown the
         /// certificate again, and is not verified again, but carries it.
         certificate: Option<String>,
+        /// The key exchange its handshake settled on.
+        group: Option<rustls::NamedGroup>,
     }
 
     /// A LocalSend device with its encryption on, as far as the requests this
@@ -6136,7 +7343,7 @@ mod tests {
     /// which need not be the certificate's: through a resolver, since
     /// `with_single_cert` refuses a key that is not.
     fn tls_peer_presenting(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> TlsPeer {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let signing = provider.key_provider.load_private_key(key).expect("a signing key");
         let fingerprint = Pin::of(&cert).to_string();
         let seen = Arc::new(Mutex::new(Seen::default()));
@@ -6217,7 +7424,13 @@ mod tests {
         let body = bytes[head + 4..].to_vec();
         let presented = tls.conn.peer_certificates().and_then(|c| c.first()).map(|c| Pin::of(c));
         let certificate = presented.map(|pin| pin.to_string());
-        lock(seen).requests.push(Asked { target: target.clone(), body: body.clone(), certificate });
+        let group = tls.conn.negotiated_key_exchange_group().map(|group| group.name());
+        lock(seen).requests.push(Asked {
+            target: target.clone(),
+            body: body.clone(),
+            certificate,
+            group,
+        });
 
         let path = target.split('?').next().unwrap_or("");
         let (code, reply) = if path == format!("{API}/register") {
@@ -6256,6 +7469,11 @@ mod tests {
         let _ = tls.flush();
     }
 
+    /// This device's info, as register_with posts it.
+    fn this_device() -> Vec<u8> {
+        serde_json::to_vec(&device_info(DEFAULT_PORT)).expect("this device's info")
+    }
+
     /// The peer as `send` and `cancel` reach it, listed with `fingerprint`.
     fn reaching(peer: &TlsPeer, fingerprint: &str) -> (Target, ureq::Agent) {
         let target = Target::of(&peer.listed(fingerprint)).expect("a peer that can be reached");
@@ -6268,8 +7486,7 @@ mod tests {
         let peer = tls_peer();
         let (target, agent) = reaching(&peer, &peer.fingerprint);
         assert!(target.base.starts_with("https://127.0.0.1:"), "{}", target.base);
-        let reply =
-            register_with(&agent, &target.base, &device_info(DEFAULT_PORT)).expect("registered");
+        let reply = register_with(&agent, &target.base, &this_device()).expect("registered");
         assert_eq!(reply["fingerprint"], json!(peer.fingerprint), "the answer is the peer's");
 
         let seen = peer.after(1);
@@ -6282,6 +7499,17 @@ mod tests {
         assert_eq!(seen.requests.len(), 1);
         assert_eq!(seen.requests[0].target, format!("{API}/register"));
         assert_eq!(seen.requests[0].certificate.as_ref(), Some(ours));
+        // aws-lc-rs's first offer, which a peer whose TLS has it takes: a
+        // hybrid of X25519 and ML-KEM-768, so a recording of the transfer is
+        // not opened by a key exchange broken later.
+        assert_eq!(seen.requests[0].group, Some(rustls::NamedGroup::X25519MLKEM768));
+    }
+
+    #[test]
+    fn an_https_peer_is_offered_the_hybrid_post_quantum_key_exchange_first() {
+        let config = pinned_tls(Pin::of(b"a peer")).expect("a configuration for it");
+        let offered: Vec<_> = config.crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(offered.first(), Some(&rustls::NamedGroup::X25519MLKEM768), "{offered:?}");
     }
 
     #[test]
@@ -6289,7 +7517,7 @@ mod tests {
         let peer = tls_peer();
         let announced = Pin::of(b"the certificate the peer announced").to_string();
         let (target, agent) = reaching(&peer, &announced);
-        let error = register_with(&agent, &target.base, &device_info(DEFAULT_PORT))
+        let error = register_with(&agent, &target.base, &this_device())
             .expect_err("a certificate that is not the one announced")
             .to_string();
         assert!(error.starts_with("certificate mismatch:"), "said as what it is: {error}");
@@ -6306,7 +7534,7 @@ mod tests {
         let peer = tls_peer();
         let (target, agent) = reaching(&peer, &peer.fingerprint.to_ascii_lowercase());
         assert_eq!(target.pin, Pin::parse(&peer.fingerprint));
-        register_with(&agent, &target.base, &device_info(DEFAULT_PORT)).expect("reached");
+        register_with(&agent, &target.base, &this_device()).expect("reached");
         assert_eq!(peer.after(1).requests.len(), 1);
     }
 
@@ -6378,7 +7606,7 @@ mod tests {
         let other = rcgen::KeyPair::generate().expect("another key");
         let impostor = tls_peer_presenting(genuine.der().clone(), key_der(&other));
         let (target, agent) = reaching(&impostor, &Pin::of(genuine.der()).to_string());
-        let error = register_with(&agent, &target.base, &device_info(DEFAULT_PORT))
+        let error = register_with(&agent, &target.base, &this_device())
             .expect_err("a handshake signed with another key");
         let seen = impostor.after(1);
         assert_eq!((seen.read, seen.requests.len()), (0, 0), "nothing was sent: {error}");

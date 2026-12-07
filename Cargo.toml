@@ -5,33 +5,44 @@ description = "LocalSend for the JayOS shell: the LocalSend v2 protocol, spoken 
 # packaging/arch/PKGBUILD's pkgver to each other.
 version = "1.0.0"
 edition = "2021"
-# The highest floor anything here declares or needs, which is what sets it:
-# the program's own src/support/sha256.rs, whose `<[T]>::as_chunks_mut` is
-# stable from 1.88, ahead of ureq 3.5's 1.85, the highest any dependency
-# declares at its newest release. The MSRV-aware resolver picks the newest
-# version of each dependency whose floor is not above this one, so a floor
-# below the newest releases' is a lock of older ones, and the same resolver is
-# why a dependency whose next release raises its floor cannot break the build
-# `--locked` promises. Arch's rust and the rustup toolchain JayOS's bootstrap
-# selects are both above it, and JayOS's workspace, which built this before
-# the move, was at 1.89.
-rust-version = "1.88"
+# The newest stable Rust, which the build is held to and the MSRV-aware
+# resolver reads: it picks the newest version of each dependency whose floor
+# is not above this one, so a floor below the newest releases' would be a
+# lock of older ones, and the same resolver is why a dependency whose next
+# release raises its floor cannot break the build `--locked` promises. The
+# program's own src/support/sha256.rs needs 1.88, for `<[T]>::as_chunks_mut`,
+# and Pin::parse's `as_chunks` the same, and no dependency declares more than
+# 1.88, rcgen's and time's. Arch's rust and the rustup toolchain JayOS's
+# bootstrap selects are both at 1.100.
+rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/Jadocee/jayos-localsend"
 resolver = "3"
 
-# The versions JayOS's workspace resolved for the program when it moved, which
-# are jayos-todoist's too. libc for the sockets the standard library will not
-# make -- the multicast group joined between socket() and bind(), and a port
-# asked for with SO_REUSEADDR -- and for `paths`' runtime directory, logind's
-# /run/user/<euid>; ureq with rustls and gzip and no default features, as
-# JayOS's workspace had it, so the client is Rust throughout and links no TLS
-# library -- packaging/steps.sh's check holds the release binary to linking
-# nothing depends= does not install -- and so it asks a peer for what it
-# asked for there, gzip among it. serde_json without `preserve_order`, as
-# there: the program writes its ordered objects through a type of its own and
-# leaves the rest to sort, and a feature that kept every map's order would
-# change the order of every state.json it writes.
+# The versions JayOS's workspace resolved for the program when it moved, each
+# raised since to its newest release. libc for the sockets the standard
+# library will not make -- the multicast group joined between socket() and
+# bind(), and a port asked for with SO_REUSEADDR -- and for `paths`' runtime
+# directory, logind's /run/user/<euid>; ureq with gzip and no default
+# features, so its TLS is rustls over AWS-LC compiled into the program and it
+# links no TLS library -- packaging/steps.sh's check holds the release binary
+# to linking nothing depends= does not install -- and so it asks a peer for
+# what it asked for in JayOS, gzip among it. serde_json
+# without `preserve_order`, as there: the program writes its ordered objects
+# through a type of its own and leaves the rest to sort, and a feature that
+# kept every map's order would change the order of every state.json it
+# writes.
+#
+# UREQ'S `rustls-no-provider`, NOT ITS `rustls`. Every request to a peer goes
+# through an agent of this program's own, whose TLS is the connector below,
+# held to the certificate a peer announced; nothing here is checked against
+# the web's certificate authorities, so the roots ureq's `rustls` bundles,
+# webpki-roots, would be a crate built for nothing, and the crypto provider is
+# this program's to choose, as rustls is named below. No `json` either: the
+# program serialises what it sends and reads what a peer answers with
+# serde_json itself, and ureq's json feature names cookie_store weakly, which
+# put it and thirty-four crates more into Cargo.lock -- url, idna and ICU's
+# among them -- to be fetched by every build and compiled by none.
 #
 # UREQ IS PINNED EXACTLY. A peer that announces https is reached through a
 # connector of this program's own, which holds the peer to the certificate it
@@ -42,26 +53,39 @@ resolver = "3"
 # caret requirement would let `cargo update` take a ureq whose transport API
 # moved, and the build would break, or keep building around a change in what
 # a connector is handed. Moving to another ureq is a decision, made here, with
-# that API read again.
+# that API read again: for 3.6.0, src/unversioned/transport/ and
+# src/tls/rustls.rs were read against 3.5.2's, and what the connector uses is
+# unchanged -- Connector, ConnectionDetails, Transport, TransportAdapter's
+# new, set_timeout and get_mut, LazyBuffers, Either and TcpConnector -- while
+# TransportAdapter's set_timeout_at, which ureq's own connector measures a
+# handshake from the connection's start with, is still ureq's alone.
 #
 # rustls is the version Cargo.lock holds for ureq, named directly because the
-# connector builds its own ClientConfig and verifier; without default
-# features, which would add aws-lc-rs, and with exactly the features ureq
-# already builds it with, so there is one build of it and not two. rcgen makes
-# the certificate this program presents to an https peer, in memory, as a run
-# starts to need one: without default features, with ring alone for its
-# crypto, the provider rustls already builds, and no PEM, since nothing is
-# written out. Its ring feature names x509-parser weakly, `x509-parser?/verify`,
-# and Cargo writes a crate named that way into Cargo.lock though nothing turns
-# it on: x509-parser and the crates under it are listed there, and fetched,
-# and never built, as cookie_store and its crates are through ureq's json.
+# connector builds its own ClientConfig and verifier, without default
+# features, with those ureq builds it with -- logging, std and tls12 -- and
+# aws_lc_rs, so there is one build of it: aws-lc-rs is the program's one
+# crypto provider, for the handshake, its signatures and the certificate
+# below, and the one rustls offers the hybrid post-quantum key exchange,
+# X25519MLKEM768, first with. aws-lc-sys builds AWS-LC's C with the C
+# compiler alone on this target, through the cc crate, and so links nothing:
+# its CMake builder is a fallback for targets the cc crate's build does not
+# cover. rcgen makes the certificate this program presents to an https peer,
+# in memory, as a run starts to need one: without default features, with
+# aws_lc_rs alone for its crypto, the provider rustls already builds, and no
+# PEM, since nothing is written out.
+#
+# ring is not built: `cargo tree` names it nowhere. Cargo.lock still lists it,
+# since rustls-webpki names it weakly, `ring?/alloc`, and Cargo writes a crate
+# named that way into the lock though nothing turns it on; so are x509-parser
+# and the crates under it, which rcgen's aws_lc_rs feature names weakly,
+# `x509-parser?/verify-aws`. Each is fetched and never compiled.
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 libc = "0.2.191"
-ureq = { version = "=3.5.2", default-features = false, features = ["rustls", "json", "gzip"] }
-rustls = { version = "0.23.47", default-features = false, features = ["logging", "std", "tls12", "ring"] }
-rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "gzip"] }
+rustls = { version = "0.23.48", default-features = false, features = ["logging", "std", "tls12", "aws_lc_rs"] }
+rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -142,6 +142,8 @@ check "status answers that nothing is happening, and succeeds" \
     '0|{"state":{},"peers":[],"port":null,"share":null}' "$ST|$(cat "$WORK/out")"
 check "its keys are status-keys.txt's, in its order" "$STATUS_KEYS" "$(printed_keys)"
 check "and nothing on stderr" "" "$(cat "$WORK/err")"
+check "having made its runtime directory, and the parent made with it, 0700 whatever the umask" "700|700" \
+    "$(stat -c %a "$LS_RUN" 2>/dev/null)|$(stat -c %a "$RUN/quickshell" 2>/dev/null)"
 
 # What a daemon leaves behind, written as the daemon writes it, read back.
 mkdir -p "$LS_RUN"
@@ -162,7 +164,8 @@ check "saying so on stderr, and naming the file" "1" "$(grep -c "ignoring unread
 rm -f "$LS_RUN"/*.json
 
 # QS_RUN_LOCALSEND names the runtime directory whole, as runtime.txt says.
-mkdir -p "$WORK/elsewhere"
+# 0700 whatever the umask: a directory its group may write is refused, below.
+mkdir -p "$WORK/elsewhere" && chmod 700 "$WORK/elsewhere"
 printf '{"state":"sent","peer":"tablet","total":2,"updated":9}\n' > "$WORK/elsewhere/state.json"
 EXTRA=(QS_RUN_LOCALSEND="$WORK/elsewhere")
 ST=$(run status)
@@ -220,6 +223,20 @@ if hold listen; then
     check "and status never prints the PIN, nor where the file is" "0|0|0" \
         "$ST|$(grep -c 97531 "$WORK/out")|$(grep -cF "$WORK" "$WORK/out")"
 
+    # The PIN from a file of this account's own, where argv, which every
+    # account can read, does not carry it.
+    printf '86420\n' > "$WORK/pin"
+    chmod 600 "$WORK/pin"
+    ST=$(run share "$WORK/note.txt" --pin-file "$WORK/pin")
+    check "share --pin-file: exit 0, asking a PIN" "0|true" "$ST|$(jq -c .pin "$WORK/out")"
+    check "the file's line, its line break left behind, is the PIN share.json keeps" "86420" \
+        "$(jq -r .pin "$LS_RUN/share.json" 2>/dev/null)"
+    chmod 644 "$WORK/pin"
+    ST=$(run share "$WORK/note.txt" --pin-file "$WORK/pin")
+    check "a PIN file other accounts can read: exit 1, saying so, and the share before it stands" \
+        "1|1|86420" \
+        "$ST|$(jq -r .error "$WORK/out" | grep -c 'is open to other accounts (mode 0644)')|$(jq -r .pin "$LS_RUN/share.json" 2>/dev/null)"
+
     # The PIN a share asks for where it names none of its own: the receiving
     # PIN, from LOCALSEND_PIN or else the settings' localsendPin.
     run share "$WORK/note.txt" >/dev/null
@@ -261,6 +278,31 @@ ST=$(run send phone "$WORK/note.txt")
 check "send to a peer never discovered: exit 1, saying to discover" \
     "1|no peer matching 'phone'. Run \`jayos-localsend discover\`" "$ST|$(jq -r .error "$WORK/out")"
 check "having written no state" "absent" "$([[ -e "$LS_RUN/state.json" ]] && echo present || echo absent)"
+
+# A PIN file is read before anything else is, and held to being this
+# account's own: a file other accounts could read is the argv it stands in
+# for, and one they could write, or one of theirs, a PIN they chose.
+printf '1234\n' > "$WORK/pin-send"
+chmod 640 "$WORK/pin-send"
+ST=$(run send phone "$WORK/note.txt" --pin-file "$WORK/pin-send")
+check "send --pin-file over a file its group can read: exit 1, saying so, before any peer is looked for" \
+    "1|the PIN file $WORK/pin-send is open to other accounts (mode 0640), so its PIN was not used: \`chmod 600 $WORK/pin-send\` keeps it to this account|absent" \
+    "$ST|$(jq -r .error "$WORK/out")|$([[ -e "$LS_RUN/state.json" ]] && echo present || echo absent)"
+chmod 600 "$WORK/pin-send"
+ln -s "$WORK/pin-send" "$WORK/pin-link"
+ST=$(run send phone "$WORK/note.txt" --pin-file "$WORK/pin-link")
+check "one reached through a link at its name: refused, though the file it leads to is fine" "1|1" \
+    "$ST|$(jq -r .error "$WORK/out" | grep -c "^the PIN file $WORK/pin-link is a link")"
+if chown 65534 "$WORK/pin-send" 2>/dev/null && [[ "$(stat -c %u "$WORK/pin-send")" != "$(id -u)" ]]; then
+    ST=$(run send phone "$WORK/note.txt" --pin-file "$WORK/pin-send")
+    check "and one of another account's: refused, naming its owner" "1|1" \
+        "$ST|$(jq -r .error "$WORK/out" | grep -c "belongs to uid 65534, not to this account")"
+else
+    skip "a PIN file of another account's not exercised: this account cannot give one away"
+fi
+ST=$(run send phone "$WORK/note.txt" --pin-file "$WORK/no-such-pin")
+check "and a PIN file that is not there: refused, naming it" "1|1" \
+    "$ST|$(jq -r .error "$WORK/out" | grep -c "^could not read the PIN file $WORK/no-such-pin")"
 
 printf '{"peers":[{"alias":"phone","fingerprint":"f1","address":"drop.example","port":53317,"protocol":"http"}],"updated":1}\n' \
     > "$LS_RUN/peers.json"
@@ -378,6 +420,135 @@ fi
 rm -f "$LS_RUN/peers.json"
 
 echo
+echo "the runtime directory, used only where it is this account's own"
+# Every verb that reads or writes there asks first, since QS_RUN_LOCALSEND can
+# name any directory: one of another account's, or a link, is refused, and
+# one of this account's own that others may reach -- as an earlier version
+# made it under a umask of 002 -- is made 0700, said once on stderr, and
+# used. Only the verbs that touch no network run here; the daemon and
+# discover run in tests/shell/test-loopback.sh, in a network of their own.
+FRESH="$WORK/fresh/localsend"
+EXTRA=(QS_RUN_LOCALSEND="$FRESH")
+ST=$(run status)
+check "one that is missing is made, 0700, as is the parent made with it, and status succeeds" "0|700|700" \
+    "$ST|$(stat -c %a "$FRESH" 2>/dev/null)|$(stat -c %a "$WORK/fresh" 2>/dev/null)"
+
+OPEN="$WORK/open"
+mkdir "$OPEN"
+EXTRA=(QS_RUN_LOCALSEND="$OPEN")
+# <mode>|<verb>|<its status>|<the start of its answer, which no refusal is>
+while IFS='|' read -r mode args status answer; do
+    chmod "$mode" "$OPEN"
+    read -ra argv <<<"$args"
+    ST=$(run "${argv[@]}")
+    check "${args%% *} over a runtime directory of its own at $mode: made 0700, said once, and it goes on" \
+        "$status|700|1|$answer" \
+        "$ST|$(stat -c %a "$OPEN")|$(grep -cxF "jayos-localsend: the runtime directory $OPEN was open to other accounts (mode 0$mode), so it was made 0700" "$WORK/err")|$(jq -r '.message // .error // (.peers | length)' "$WORK/out" | cut -c1-24)"
+done <<CASES
+777|status|0|0
+770|cancel|0|cancelled
+755|unshare|0|nothing was shared
+777|share $WORK/note.txt|1|LocalSend is not running
+777|send phone $WORK/note.txt|1|no peer matching 'phone'
+CASES
+ST=$(run status)
+check "and once closed, it is used with nothing said" "0|" "$ST|$(cat "$WORK/err")"
+
+# Both rules at once: a directory open to others that holds a link one of
+# them planted is closed, and the link in it passed over, not followed.
+chmod 777 "$OPEN"
+rm -f "${OPEN:?}/state.json"
+printf '{"state":"sent","peer":"elsewhere","updated":1}\n' > "$WORK/planted-state.json"
+ln -s "$WORK/planted-state.json" "$OPEN/state.json"
+ST=$(run status)
+check "one at 777 holding a state.json planted as a link: closed, said, and the link passed over, said" \
+    "0|700|1|{}|1" \
+    "$ST|$(stat -c %a "$OPEN")|$(grep -cxF "jayos-localsend: the runtime directory $OPEN was open to other accounts (mode 0777), so it was made 0700" "$WORK/err")|$(jq -c .state "$WORK/out")|$(grep -cxF "warning: ignoring $OPEN/state.json: it is a link, and nothing in the runtime directory is read through one" "$WORK/err")"
+rm -f "${OPEN:?}/state.json"
+
+chmod 777 "$OPEN"
+ln -s "$OPEN" "$WORK/linked"
+EXTRA=(QS_RUN_LOCALSEND="$WORK/linked")
+ST=$(run status)
+check "a link at its name is refused, and the directory it leads to is not closed through it" "1|1|777" \
+    "$ST|$(jq -r .error "$WORK/out" | grep -c "^the runtime directory $WORK/linked is a link, not a directory")|$(stat -c %a "$OPEN")"
+THEIRS="$WORK/theirs"
+mkdir "$THEIRS" && chmod 777 "$THEIRS"
+EXTRA=(QS_RUN_LOCALSEND="$THEIRS")
+if chown 65534 "$THEIRS" 2>/dev/null && [[ "$(stat -c %u "$THEIRS")" != "$(id -u)" ]]; then
+    ST=$(run share "$WORK/note.txt")
+    check "and one of another account's, open to all, is refused, naming its owner, and left as it was" "1|1|777" \
+        "$ST|$(jq -r .error "$WORK/out" | grep -c "^the runtime directory $THEIRS belongs to uid 65534, not to this account")|$(stat -c %a "$THEIRS")"
+else
+    skip "a runtime directory of another account's not exercised: this account cannot give one away"
+fi
+EXTRA=()
+
+echo
+echo "the files under it, read only where each is this account's own"
+# A directory others could once write may hold what one of them planted there.
+# Each file is opened through no link at its name and without waiting on a
+# FIFO, and read only where it is a regular file of this account's own;
+# anything else is passed over as though it were not there, and said once on
+# stderr.
+PLANTED="$WORK/planted"
+mkdir "$PLANTED" && chmod 700 "$PLANTED"
+EXTRA=(QS_RUN_LOCALSEND="$PLANTED")
+passed_over() { # passed_over <file> <why>: whether stderr says it was passed over
+    grep -cxF "warning: ignoring $PLANTED/$1: $2" "$WORK/err"
+}
+A_LINK="it is a link, and nothing in the runtime directory is read through one"
+
+printf '{"state":"sent","peer":"elsewhere","total":1,"updated":1}\n' > "$WORK/state-elsewhere.json"
+printf '{"peers":[{"alias":"phone","fingerprint":"f9","address":"127.0.0.1","port":9,"protocol":"http"}],"updated":1}\n' \
+    > "$WORK/peers-elsewhere.json"
+printf '{"port":9}\n' > "$WORK/port-elsewhere.json"
+for name in state peers port; do
+    ln -s "$WORK/$name-elsewhere.json" "$PLANTED/$name.json"
+done
+ST=$(run status)
+check "a state.json, peers.json and port.json that are links are not followed: status has none, says why, succeeds" \
+    "0|{}|[]|null|1|1|1" \
+    "$ST|$(jq -c .state "$WORK/out")|$(jq -c .peers "$WORK/out")|$(jq -c .port "$WORK/out")|$(passed_over state.json "$A_LINK")|$(passed_over peers.json "$A_LINK")|$(passed_over port.json "$A_LINK")"
+rm -f "${PLANTED:?}/state.json" "${PLANTED:?}/port.json"
+
+ST=$(run send phone "$WORK/note.txt")
+check "nor a peers.json: send finds no peer to dial, and says why" "1|no peer matching 'phone'|1" \
+    "$ST|$(jq -r .error "$WORK/out" | cut -c1-24)|$(passed_over peers.json "$A_LINK")"
+rm -f "${PLANTED:?}/peers.json"
+
+printf '{"id":"s9","peer":{"alias":"phone","address":"127.0.0.1","port":9,"protocol":"http"},"direction":"send"}\n' \
+    > "$WORK/session-elsewhere"
+ln -s "$WORK/session-elsewhere" "$PLANTED/session"
+ST=$(run cancel)
+check "nor a session: cancel tells no peer, takes nothing away, and says why" "0|link|1" \
+    "$ST|$([[ -L "$PLANTED/session" ]] && echo link)|$(passed_over session "$A_LINK")"
+rm -f "${PLANTED:?}/session"
+
+mkfifo "$PLANTED/port.json"
+(cd "$WORK" && env -i PATH="$PATH" HOME="$HOME_DIR" XDG_RUNTIME_DIR="$RUN" XDG_CONFIG_HOME="$WORK/config" \
+    QS_RUN_LOCALSEND="$PLANTED" timeout 10 "$BIN" share "$WORK/note.txt" >"$WORK/out" 2>"$WORK/err")
+ST=$?
+check "a port.json that is a FIFO is answered at once, not waited on: share finds no daemon" \
+    "1|LocalSend is not running|1" \
+    "$ST|$(jq -r .error "$WORK/out" | cut -c1-24)|$(passed_over port.json "it is not a regular file")"
+rm -f "${PLANTED:?}/port.json"
+
+printf '{"id":"x","files":{"f":{"id":"f","fileName":"note.txt","size":6}},"paths":{"f":"%s"},"pin":"","expires":%s}\n' \
+    "$WORK/note.txt" "$(( $(date +%s) + 600 ))" > "$PLANTED/share.json"
+ST=$(run status)
+check "a share.json of this account's own is read: status carries its share" "0|[\"note.txt\"]" \
+    "$ST|$(jq -c .share.files "$WORK/out")"
+if chown 65534 "$PLANTED/share.json" 2>/dev/null && [[ "$(stat -c %u "$PLANTED/share.json")" != "$(id -u)" ]]; then
+    ST=$(run status)
+    check "the same, another account's: passed over, said, and no share" "0|null|1" \
+        "$ST|$(jq -c .share "$WORK/out")|$(passed_over share.json "it belongs to uid 65534, not to this account")"
+else
+    skip "a file of another account's under the runtime directory not exercised: this account cannot give one away"
+fi
+EXTRA=()
+
+echo
 echo "port-free, which localsend-setup.sh branches on"
 if hold listen; then
     PORT=$HELD_PORT
@@ -432,8 +603,8 @@ cancel --force|force|[]
 unshare --all|all|[]
 daemon --intervall 30|intervall|["--interval","--stale","--no-scan"]
 discover --timeoutt 1|timeoutt|["--timeout","--no-scan"]
-send phone note.txt --cheksum|cheksum|["--pin","--checksum"]
-share note.txt --chekcsum|chekcsum|["--pin","--minutes","--checksum"]
+send phone note.txt --cheksum|cheksum|["--pin","--pin-file","--checksum"]
+share note.txt --chekcsum|chekcsum|["--pin","--pin-file","--minutes","--checksum"]
 CASES
 check "the daemon refused before binding anything: no port.json" "absent" \
     "$([[ -e "$LS_RUN/port.json" ]] && echo present || echo absent)"
@@ -445,17 +616,22 @@ while IFS='|' read -r args message; do
     check "${args:-send}: exit 1, saying $message" "1|false|$message" \
         "$ST|$(jq -r .ok "$WORK/out")|$(jq -r .error "$WORK/out")"
 done <<'CASES'
-send|usage: jayos-localsend send <peer> <file>... [--pin N] [--checksum]
-send phone|usage: jayos-localsend send <peer> <file>... [--pin N] [--checksum]
+send|usage: jayos-localsend send <peer> <file>... [--pin N | --pin-file PATH] [--checksum]
+send phone|usage: jayos-localsend send <peer> <file>... [--pin N | --pin-file PATH] [--checksum]
 send phone note.txt --pin|--pin expects a number, as `--pin 1234` or `--pin=1234`
 send phone note.txt --pin --checksum|--pin expects a number, as `--pin 1234` or `--pin=1234`
 send phone note.txt --checksum=yes|--checksum takes no value
+send phone note.txt --pin-file|--pin-file expects the path of a file holding the PIN, as `--pin-file PATH`
+send phone note.txt --pin-file=|--pin-file expects the path of a file holding the PIN, as `--pin-file PATH`
+send phone note.txt --pin 1 --pin-file pin|--pin and --pin-file both give the PIN: give one of them
 daemon --no-scan=1|--no-scan takes no value
 discover --no-scan=yes|--no-scan takes no value
-share|usage: jayos-localsend share <file>... [--pin N] [--minutes M] [--checksum]
+share|usage: jayos-localsend share <file>... [--pin N | --pin-file PATH] [--minutes M] [--checksum]
 share note.txt --minutes 0|--minutes takes a whole number from 1 to 1440
 share note.txt --minutes 1441|--minutes takes a whole number from 1 to 1440
 share note.txt --pin|--pin expects a value, as `--pin 30`
+share note.txt --pin-file --checksum|--pin-file expects the path of a file holding the PIN, as `--pin-file PATH`
+share note.txt --pin-file pin --pin=|--pin and --pin-file both give the PIN: give one of them
 CASES
 check "and still nothing bound: no port.json" "absent" "$([[ -e "$LS_RUN/port.json" ]] && echo present || echo absent)"
 

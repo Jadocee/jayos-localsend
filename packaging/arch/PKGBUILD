@@ -51,7 +51,8 @@ makedepends=('cargo' 'git' 'mold')
 # which base brings, and binutils' readelf comes with base-devel.
 checkdepends=('curl' 'jq' 'python')
 # !lto: makepkg's lto option adds -flto=auto to C flags that reach only
-# ring's C, which the release profile's own LTO does not cover anyway.
+# AWS-LC's C, which aws-lc-sys compiles through the cc crate, and which the
+# release profile's own LTO does not cover anyway.
 # !debug: the profile strips, so a -debug split package would be empty.
 options=('!lto' '!debug')
 source=()

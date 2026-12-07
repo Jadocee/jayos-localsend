@@ -20,7 +20,22 @@ from, and by forty command lines that print, exit and leave files byte for
 byte alike through both builds. Three things have changed since, each said
 below where it belongs: a peer that announces `https` is held to the
 certificate it announced, no request to a peer goes through a proxy, and the
-UDP answer to an announcement goes to the group.
+UDP answer to an announcement goes to the group. Six more came after those,
+also each said where it belongs: TLS is rustls over aws-lc-rs, which offers
+the hybrid post-quantum key exchange first; an accepted sender may upload
+each file once; the bytes a prompt shows cannot be made small by the sizes
+offered; the debug log names a request by its path alone; at most sixteen
+announcements are answered at once; and each file under the runtime
+directory is made new, never through a link, and its owner's alone. And six
+after those, each said where it belongs: `send` and `share` read a PIN from a
+file of the caller's own, where `--pin` shows it to every account; the runtime
+directory is used only where it is this account's own, made 0700 where it is
+missing or open to others, and each file in it read only where it is a regular
+file of this account's own, through no link; an upload's session and token,
+and a cancel's session, are compared in constant time, the address first; a
+prepare-upload that names one file twice is refused with 400; the two sockets
+made through libc are closed across an exec; and ids and tokens come from
+getrandom(2), and none is made where it fails.
 
 ## The verbs
 
@@ -28,21 +43,28 @@ UDP answer to an announcement goes to the group.
 |---|---|---|---|
 | `daemon [--interval S] [--stale S] [--no-scan]` | JayOS's island, which starts it bare while LocalSend is on | nothing while it runs | runs until stopped; 1 where it cannot join the discovery group |
 | `discover [-t S \| --timeout S] [--no-scan]` | `localsend-send.sh`, which picks a device from it | a list of peers | 0, or 1 where it cannot join the group |
-| `send <peer> <file>... [--pin N] [--checksum]` | `localsend-send.sh`, with a fingerprint | the envelope | 0 sent, 1 not |
+| `send <peer> <file>... [--pin N \| --pin-file PATH] [--checksum]` | `localsend-send.sh`, with a fingerprint | the envelope | 0 sent, 1 not |
 | `cancel` | a person | the envelope | 0 |
 | `status` | the LocalSend page | `{state, peers, port, share}` | 0 |
-| `share <file>... [--pin N] [--minutes M] [--checksum]` | a person | what is offered | 0, or 1 |
+| `share <file>... [--pin N \| --pin-file PATH] [--minutes M] [--checksum]` | a person | what is offered | 0, or 1 |
 | `unshare` | a person | the envelope | 0, or 1 where share.json cannot be removed |
 | `port-free [PORT]` | `localsend-setup.sh`, as an `if` | nothing | 0 free, 1 taken |
+
+Every verb but `port-free` reads or writes the runtime directory, and each,
+before it reads or writes anything there, binds a port or joins the group,
+makes it 0700 where it is this account's own and open to others, saying so
+once on stderr, and answers 1, with the envelope, where it may not be used
+at all; `send` and `share` read a PIN file first (*The files*, *Sending*).
 
 No verb, or one it does not have, is refused with exit 2 and an envelope
 naming the verbs it has. An option a verb does not take is refused with 2 and
 an envelope naming the options it does, and an option misused -- a value on
-a switch, `--pin` with nothing after it, a share for no minutes -- is the
-program's own usage text, with 1; `port-free` takes no option, so every one
-is its 2. `contract/verbs.txt` lists the verbs, made from the dispatch in
-`main()`. **Run**: `tests/shell/test-cli.sh`, every refusal and usage text of
-every verb, and the unit tests of each parser.
+a switch, `--pin` or `--pin-file` with nothing after it, the two together,
+a share for no minutes -- is the program's own usage text, with 1;
+`port-free` takes no option, so every one is its 2. `contract/verbs.txt`
+lists the verbs, made from the dispatch in `main()`. **Run**:
+`tests/shell/test-cli.sh`, every refusal and usage text of every verb, and
+the unit tests of each parser.
 
 The envelope is `{"ok": true, "message": ...}` or `{"ok": false, "error":
 ...}`, the same line on stderr where it is a failure, and stdout is only ever
@@ -127,56 +149,136 @@ the stalest giving way. **Run**: the unit tests of each bound, the table's
 cap, the port and the scheme, and `test-loopback.sh`'s peers.json.
 
 **Receiving.** A `prepare-upload` (section 4.1) is answered in this order: a
-400 for a body it cannot read; a PIN where one is set, its lockout first; 204
-for no files; 409 while a transfer is running or another prompt is on
-screen; and otherwise the island's prompt, each code the one 4.1's table
-gives. The daemon writes state.json's `pending` -- the peer, the first file's
-name, the number of files and their bytes -- and waits up to sixty seconds for
-`decision`, which the island writes `accept` or `decline` into. Anything but
-`accept`, silence included, is `declined` and a 403; `accept` grants a session
-of one token per file, in the sender's order. Each `upload` (4.2) must bring
-the session's token from the address it was granted to, a `Content-Length`,
-and no more bytes than the file was offered as; it is written under the
-download directory with its folders kept, every component reduced to a safe
-name and twelve deep at most, beside a file of the same name as `name (1).ext`
-rather than over it, and refused if the path resolves outside the directory. A
-body short of its size, or one whose SHA-256 is not the one offered, is
-deleted and the transfer `failed`; the last file makes it `received`. A
-`cancel` (4.3) ends the session only for the address it was granted to. A
-session its sender has left alone for five minutes gives its place up.
-**Run**: `test-loopback.sh`, a send refused for its PIN with nothing written,
+400 for a body it cannot read, one that names a file id twice among them; a
+PIN where one is set, its lockout first; 204 for no files; 409 while a
+transfer is running or another prompt is on screen; a 500 where no tokens
+can be made for it (below); and otherwise the island's prompt, each code the
+one 4.1's table gives. A file id named twice was two files under one id,
+whose session held two tokens under it, of which an upload could match only
+the first: it never completed, and it held receiving shut to every other
+sender until it was left idle for five minutes. The daemon writes
+state.json's `pending` -- the peer, the first file's name, the number of
+files and their bytes, a negative size counted as none and the sum
+saturating, so that no size offered beside another can make it smaller than
+a file may bring -- and waits up to sixty seconds for `decision`, which the
+island writes `accept` or `decline` into. Anything but `accept`, silence
+included, is `declined` and a 403; `accept` grants a session of one token
+per file, in the sender's order, made before the person was asked. Each
+`upload` (4.2) must come from the address the session was granted to, asked
+first and alone, and bring the session's id and the file's token, both
+compared in constant time whatever the other answers, and a
+`Content-Length`, and no more bytes than the file was offered as, and is
+taken once: an upload of a file already under way or arrived is answered
+403, as LocalSend's own server answers it, and one that fails gives its file
+back. It is written under the download directory with its folders kept,
+every component reduced to a safe name and twelve deep at most, beside a
+file of the same name as `name (1).ext` rather than over it, and refused if
+the path resolves outside the directory. A body short of its size, or one
+whose SHA-256 is not the one offered, is deleted and the transfer `failed`;
+the last file makes it `received`. A `cancel` (4.3) ends the session only
+for the address it was granted to, its id compared the same way. A session
+its sender has left alone for five minutes gives its place up. **Run**:
+`test-loopback.sh`, a send refused for its PIN with nothing written,
 accepted with two files and a checksum, a file three chunks long arriving
 byte for byte, the next free name, a decline, and the decision file taken;
-and the unit tests of the names, the depth, the reservation racing in eight
-threads, the cancel's address, the idle session and the PIN's lockout.
+and, with curl as the sender, a prompt's bytes over a size of i64's largest
+beside one of its negative plus twelve, a file uploaded twice, the second
+refused with no copy kept, and a file id named twice, refused 400 with
+nothing asked; and the unit tests of the names, the depth, the reservation
+racing in eight threads, the cancel's address, an upload's address, session
+and token, the idle session, the PIN's lockout, the bytes offered, a file
+taken once and a file id named twice, refused as a body and over a socket.
 **Read**: a session abandoned mid-file, and a body cut short, which no suite
 sends.
 
 **What it will hold.** Sixty-four connections at once, each read for at most
-sixty seconds idle and written for thirty; a request's head to 64 KiB and a
-hundred headers; a metadata body to 4 MiB; a peer's answer to 1 MiB; and a
-PIN table of 4,096 addresses. Five wrong PINs from one address lock that
-address out for a minute, and a PIN of the right length takes the same time
-to compare however many of its characters were right. **Run**: the unit tests
-of the connection cap, the PIN's lockout and its table, and the
-comparison.
+sixty seconds idle and written for thirty; sixteen answers to announcements
+at once, each a register that may wait three seconds, past which an
+announcement goes unanswered; a request's head to 64 KiB and a hundred
+headers; a metadata body to 4 MiB; a peer's answer to 1 MiB; and a PIN table
+of 4,096 addresses. Five wrong PINs from one address lock that address out
+for a minute. A PIN, an upload's session id and token, and a cancel's
+session id each take the same time to compare wherever a guess differs from
+them and however long the guess is: every byte of the right one is read,
+with itself where the lengths differ, where `==`, which the session and the
+token were compared with, stops at the first byte that differs, and nothing
+bounds how often a sender may guess at a token. **Run**: the unit tests of
+the connection cap, the PIN's lockout and its table, and the comparison,
+over a PIN by value and over the upload's session and token and the
+cancel's session by time: guesses at a secret a mebibyte long, wrong in its
+first byte, in its last, a prefix and a byte too long, the fastest of eight
+rounds of each within a quarter of one another, which they came within one
+per cent of; and `test-loopback.sh`, three hundred announcements at once,
+each naming a port that never answers, over which alpha holds a few dozen
+threads at most.
+
+**Its sockets, and its ids.** Every socket the daemon holds is closed
+across an exec: std makes its own with O_CLOEXEC, and the two the program
+makes through libc -- the group's, whose options go between socket() and
+bind(), and `port-free`'s, bound with SO_REUSEADDR -- are made with
+SOCK_CLOEXEC. Nothing here execs; a later version, or a library linked in,
+that started a program would otherwise hand it the group's socket, to hold
+and read the group on after the daemon had gone. Session ids, upload
+tokens, download sessions and the ids `send` and `share` give their files
+come from the kernel's generator through getrandom(2), which needs no file,
+so a sandbox with no /dev, or a process out of descriptors, makes them all
+the same. Where getrandom fails, none is made, and what wanted one is
+refused: a prepare-upload with 500 before the person is asked anything, a
+prepare-download with 500 and the page with a note, and `send` and `share`
+with 1. An earlier version read /dev/urandom, and where it could not, made a
+token from the clock, the pid and an address on the stack, which a peer
+that knows the time it asked can guess. **Run**: the unit tests of the
+flag on both sockets, of a mebibyte drawn twice, and of getrandom failing,
+as a kernel without the call fails, at each of the calls a session of two
+files makes and at a download's, through a switch compiled into tests
+alone; and `test-loopback.sh`, the flags of every socket alpha holds, each
+with O_CLOEXEC, and a share made with /dev/urandom bound to /dev/null, its
+ids made and nothing said. **Read**: getrandom failing on a kernel, which
+only that switch stands in for; a call it answers in part, which it never
+does for the sixteen bytes an id takes; and an exec, which nothing here
+makes.
 
 ## Sending
 
 `send` finds the peer in peers.json by fingerprint or alias, and refuses one
 whose address is not an IP address, since a name could send the file
 anywhere. It offers each file by its name, size, a type from its extension
-and, with `--checksum`, its SHA-256; asks with `prepare-upload` and `--pin`'s
-PIN, waiting seventy seconds for the person on the other side; and uploads
-each file the peer accepted, in the peer's order, streamed, with fifteen
-minutes for each. Each answer the protocol defines is said as itself: a PIN
-wanted or wrong, a decline, a peer busy, too many tries. It writes state.json
-as it goes -- `pending` with `direction` `send`, `sending` with a percentage,
-`sent` or `failed` -- and the session to `session`, which `cancel` reads to
-tell the peer and which `send` removes once every file has gone. **Run**:
+and, with `--checksum`, its SHA-256; asks with `prepare-upload` and the PIN
+`--pin` or `--pin-file` gives, waiting seventy seconds for the person on the
+other side; and uploads each file the peer accepted, in the peer's order,
+streamed, with fifteen minutes for each. Each answer the protocol defines is
+said as itself: a PIN wanted or wrong, a decline, a peer busy, too many
+tries. It writes state.json as it goes -- `pending` with `direction` `send`,
+`sending` with a percentage, `sent` or `failed` -- and the session to
+`session`, which `cancel` reads to tell the peer and which `send` removes
+once every file has gone. **Run**:
 `test-loopback.sh`, between two daemons both ways, and `test-cli.sh`, a peer
 never discovered, one named by a host name, a file that is not there and a
 peer that does not answer.
+
+**The PIN on the command line.** `--pin N` puts the PIN in argv, which every
+account on the machine can read while the command runs, through
+/proc/<pid>/cmdline, which is how `ps` shows it: it is kept, for a person at
+a terminal who accepts that. `--pin-file PATH`, which `send` and `share`
+both take, reads it from a file instead, and only where the file is the
+caller's alone: a regular file, reached through no link at its own name,
+owned by the effective uid and closed to its group and to others, 0600 or
+less, as ssh holds a private key, since one of another account's, or one
+others can read or write, is a PIN somebody else chose or the argv it stands
+in for. Its one line is the PIN, the line break that ends it left behind;
+an empty file, several lines, a control character, more than 256 bytes and
+bytes that are not text are each refused, said, and so is a FIFO, at once,
+without waiting for something to write to it. The file is read before
+anything else is done, so a refusal leaves no trace of a transfer. The
+environment would hide a PIN too, but the one variable this program reads
+for a PIN, `LOCALSEND_PIN`, is the PIN receiving asks of senders, and read
+by `send` it would go to every peer sent to. JayOS passes neither option.
+**Run**: the unit tests of both parsers' spellings and refusals, and of
+every mode open to others, a link, a directory, a FIFO answered within five
+seconds, another account's file and each content refused; `test-cli.sh`, a
+share whose PIN comes from a file, kept in share.json, a file at 0644 and
+one at 0640 refused, a link, another account's and a missing one; and
+`test-loopback.sh`, a send to beta with its PIN read from a file.
 
 `cancel` tells the peer in `session` the transfer is over, where there is one,
 and gives up waiting after five seconds; it says `cancelled` either way.
@@ -196,7 +298,11 @@ certificate mismatch and both fingerprints; and the handshake's signature is
 checked against that certificate as any is, so a device that presents the
 certificate without its key gets no further. A peer listed as `https` with a
 fingerprint that is not 64 hex digits is refused before it is dialled, and
-`send` says so. A plain `http` peer is reached as before.
+`send` says so. A plain `http` peer is reached as before. The TLS is rustls
+over aws-lc-rs, the program's one crypto provider, which offers the hybrid
+post-quantum key exchange, X25519MLKEM768, first; a peer whose TLS has it,
+as rustls with aws-lc-rs does, settles on it, so a recording of the
+transfer is not opened by a key exchange broken later.
 
 Each request to an `https` peer presents a certificate of this machine's, as
 LocalSend's server requires unless it is serving its web page, taking any that
@@ -251,32 +357,100 @@ the names of the files on the way. **Run**: `test-cli.sh`, a `send` and a
 The download API (section 5), for a device with no LocalSend on it. `share`
 asks that a daemon answer on the port port.json names -- a port file outlives
 its daemon -- resolves each file now, and records them in share.json for
-thirty minutes, `--minutes` from one to a day, behind its own `--pin` or else
-the PIN receiving asks. It prints what it offers: the names, when it ends,
-whether it asks a PIN, and `http://<address>:<port>/` for each IPv4 address
-of an interface that is up and not loopback; `status` carries the same while
-the share lasts. Neither ever prints the PIN or a path. The daemon reads
-share.json at each request, so a share needs no restart: `GET /` is a page
-that asks for the PIN in a form posted back, and lists the files, every name
-escaped, under a policy that lets it run no script; `prepare-download` names
-the files and hands this address a session; `download` sends a file, as an
-attachment, only to the address its session was handed to, and only a file
-the share named, by an id the share made. A refreshed page keeps its session,
-and a stopped share's sessions reach nothing. `unshare` removes share.json.
-**Run**: `test-loopback.sh`, against a daemon over loopback -- the page's three
-answers to a PIN, `prepare-download` with and without one, a download byte for
-byte, `unshare`, and a stopped share's session; `test-cli.sh`, `share`,
-`status`'s share and `unshare` against a port held for a daemon, the PIN's
-three sources, an expired share and a share's limits; and the unit tests,
-two of them end to end over a socket. **Read**: a phone's browser, and the
-LocalSend app's own download client; a page with addresses in it, since the
-suites' network has none but loopback's.
+thirty minutes, `--minutes` from one to a day, behind its own PIN, from
+`--pin` or `--pin-file` (*Sending*), or else the PIN receiving asks. It prints
+what it offers: the names, when it ends, whether it asks a PIN, and
+`http://<address>:<port>/` for each IPv4 address of an interface that is up
+and not loopback; `status` carries the same while the share lasts. Neither
+ever prints the PIN or a path. The daemon reads share.json at each request, so
+a share needs no restart: `GET /` is a page that asks for the PIN in a form
+posted back, and lists the files, every name escaped, under a policy that lets
+it run no script; `prepare-download` names the files and hands this address a
+session; `download` sends a file, as an attachment, only to the address its
+session was handed to, and only a file the share named, by an id the share
+made. A refreshed page keeps its session, and a stopped share's sessions reach
+nothing. `unshare` removes share.json. **Run**: `test-loopback.sh`, against a
+daemon over loopback -- the page's three answers to a PIN, `prepare-download`
+with and without one, a download byte for byte, `unshare`, and a stopped
+share's session; `test-cli.sh`, `share`, `status`'s share and `unshare`
+against a port held for a daemon, the PIN's four sources, an expired share and
+a share's limits; and the unit tests, two of them end to end over a socket.
+**Read**: a phone's browser, and the LocalSend app's own download client; a
+page with addresses in it, since the suites' network has none but loopback's.
 
 ## The files
 
 Under `$XDG_RUNTIME_DIR/quickshell/localsend/`, or the directory
 `QS_RUN_LOCALSEND` names; `contract/runtime.txt` lists what is read, written
-and removed of each, made from the code.
+and removed of each, made from the code. Each is written whole, to a
+temporary beside it renamed into its place, and the temporary is made new,
+with O_EXCL after whatever stood at its name is taken away, so nothing is
+written through a link planted there, and with mode 0600, so share.json,
+which holds a share's own PIN, is its owner's alone. **Run**: the unit test of
+the write over a link, and `test-loopback.sh`, share.json and state.json at
+600.
+
+**The directory itself** is used only where it is this account's own: every
+verb that reads or writes there -- all but `port-free` -- asks first, before
+it reads or writes anything there, binds a port or joins the group. Where
+JayOS puts it, under $XDG_RUNTIME_DIR, it is the person's own;
+`QS_RUN_LOCALSEND` can name any other, and one another account may write is
+one it could plant files in. A link, anything but a directory, and a directory
+of another account's are refused, with 1 and an envelope saying why and what
+to do. One of this account's own that is open to others in any way -- writable
+by its group or by others, as an earlier version made it under a umask of 002,
+or only readable -- is made 0700, said once on stderr, and used: refused, as
+it was, it stopped LocalSend outright for a person whose directory sat under
+$XDG_RUNTIME_DIR, which is 0700 itself and where no other account could ever
+have reached it. The name is asked of first, so that a link and anything but a
+directory are each said as what they are; then the directory is opened with
+O_DIRECTORY and O_NOFOLLOW, asked through that descriptor whose it is, and
+closed through it, so the mode lands on the directory that was asked whose it
+is, and a link at the name by then is refused, not followed. A missing
+directory is made 0700, as is each parent made with it, where they were made
+as the umask said, 0755 on most machines; a file's write makes it again the
+same way, should it be taken away under a running daemon. `paths::widget_dir`
+and `store::write_atomic` make the directories, each now differing from
+JayOS's copy by that (`src/support/mod.rs`).
+
+**Each file in it** is read only where it is this account's own: opened with
+O_NOFOLLOW, so a link at its name is not followed, and O_NONBLOCK, so a FIFO
+there does not hold the reader until something writes to it, and read only
+where what was opened is a regular file owned by the effective uid. Anything
+else is passed over as though it were absent, as a file that cannot be parsed
+is, and said once on stderr, once for each name, since the daemon reads
+share.json at every request. What is read there decides what is done -- the
+daemon serves the files share.json names and takes `decision` as the person's
+answer, `send` dials the address peers.json gives, `cancel` tells the peer
+`session` names, and `status` is what the page shows -- and a directory
+another account could once write may hold what it planted then, or a link to a
+file of this account's own. Writing already held: each file is written to a
+temporary made new with O_EXCL and renamed over its name, which follows no
+link and replaces whatever stood there, and a removal takes a link away, never
+what it names. settings.json, outside the directory and often a link into a
+person's dotfiles, is read as before. **Run**: the unit tests of the
+directory, closed from nine modes, 0777 and 0770 to 0755 and 0711 with the
+sticky and setgid bits among them, and left at 0700, a link refused from the
+name and from the descriptor with what it leads to left open, and a file,
+nothing and another account's open directory refused and left as they were; of
+the directories made 0700; and of the files, a decision and a share.json
+reached through a link, a directory, a FIFO and another account's file holding
+a share, each passed over; `test-cli.sh`, a missing directory made 0700 with
+its parent, status, cancel, unshare, share and send each over a directory of
+their own at 777, 770 or 755, closed, said once and answering as they would
+anyway, one at 777 holding a planted link closed and the link passed over, and
+a link and another account's directory refused; and links planted as
+state.json, peers.json, port.json and session, a FIFO as port.json and another
+account's share.json, each passed over and said; and `test-loopback.sh`, a
+daemon closing its directory at 777 and listening, `discover` closing one at
+770, both refused over a link before either binds anything, and a decision
+planted as a link to an accept during a prompt, passed over while the prompt
+waits on. **Read**: a name that changes between the name's test and the
+descriptor's, which no test can make happen between the two, so the
+descriptor's half is held to a link by being given one directly; and a hard
+link planted to a file of this account's own, which the owner's test passes
+and the kernel's fs.protected_hardlinks, on by default, keeps any other
+account from making.
 
 | File | Written by | Read by |
 |---|---|---|
@@ -324,13 +498,18 @@ as LocalSend's switch moves. The download directory is `LOCALSEND_DIR`, or the
 shell's `localsendDir` in its settings.json, a leading `~` expanded -- the
 field is a text box in the shell's settings -- or `~/Downloads/LocalSend`. The
 PIN receiving asks, and a share without its own, is `LOCALSEND_PIN`, or
-`localsendPin`. An empty value of any of the four is none. `LOCALSEND_DEBUG`,
-set even to nothing, puts the daemon's notes on stderr. settings.json is where
+`localsendPin`; `send` reads neither, since its PIN is the receiver's, given
+by `--pin` or `--pin-file`. An empty value of any of the four is none.
+`LOCALSEND_DEBUG`, set even to nothing, puts the daemon's notes on stderr,
+each request named by its method and path, never its query, which carries a
+PIN, an upload's token and a session's id. settings.json is where
 JayOS's paths.sh and Paths.qml put it, `QS_SHELL_DIR` and a running shell's
 published root among the ways, by the copy of JayOS's `paths` in
 `src/support/`. **Run**: `test-loopback.sh`, a daemon receiving into its
-settings' `~/inbox` and another into its `LOCALSEND_DIR`; `test-cli.sh`, the
-PIN from each source and an empty one; and the unit tests of `paths`.
+settings' `~/inbox` and another into its `LOCALSEND_DIR`, and one with
+`LOCALSEND_DEBUG` set, whose log names the paths it was asked and carries no
+`pin=`, `token=` or `sessionId=`; `test-cli.sh`, the PIN from each source and
+an empty one; and the unit tests of `paths` and of the log's line.
 
 ## The network
 
@@ -342,30 +521,72 @@ defaults and the Android claim, from the protocol's section 1.
 
 ## What has run, and what has only been read
 
-Run, in a container that is not Arch: `cargo test`, 79 cases in the program
-and 32 in `src/support/`, among them two end to end over a socket on
-loopback and eight with a rustls server on loopback standing in for an
-https peer; `tests/shell/test-cli.sh`, 89 cases over the built program;
-`tests/shell/test-loopback.sh`, 60 cases, with the daemons in a user, network,
+Run, in a container that is not Arch: `cargo test`, 93 cases in the program
+and 34 in `src/support/`, among them three end to end over a socket on
+loopback and eight with a rustls server on loopback standing in for an https
+peer; `tests/shell/test-cli.sh`, 118 cases over the built program;
+`tests/shell/test-loopback.sh`, 78 cases, with the daemons in a user, network,
 UTS and PID namespace of their own, laid out for multicast without `ip`;
 `tests/shell/test-packaging.sh` and `tests/shell/test-release.sh`, which
-`docs/RELEASES.md` describes; rustfmt and Clippy clean; the crate built and
-tested with Rust 1.88, its `rust-version`; both suites, and forty command
-lines byte for byte, over JayOS's own build of the program, before the three
-changes named at the top; a mutation of each of forty-one things the checks
-exist to catch, of which every one changing what the program does was
-caught; and, over the three changes, a mutation of each of twelve more, every
-one caught: the certificate compared with the pin, the client certificate,
-the handshake's signature, a fingerprint read in either case, a malformed
-one refused, the fingerprint a `prepare-upload` claims, the scheme an
-announcement is answered by, an `https` address refused where no pin was
-given, a mismatch said as itself, the proxy ignored, the group the UDP
-answer goes to, and a daemon passing over its own answer. ShellCheck was
-clean over every script before the three changes, and has not been run over
-the two suites they changed.
+`docs/RELEASES.md` describes; `packaging/steps.sh build` and `check`, both
+suites over the release build; rustfmt and Clippy 1.100 clean; the crate built
+and tested with Rust 1.100.1, its `rust-version` 1.100; `cargo audit` finding
+no advisory in Cargo.lock; both suites, and forty command lines byte for byte,
+over JayOS's own build of the program, before the three changes named at the
+top; a mutation of each of forty-one things the checks exist to catch, of
+which every one changing what the program does was caught; and, over the three
+changes, a mutation of each of twelve more, every one caught: the certificate
+compared with the pin, the client certificate, the handshake's signature, a
+fingerprint read in either case, a malformed one refused, the fingerprint a
+`prepare-upload` claims, the scheme an announcement is answered by, an `https`
+address refused where no pin was given, a mismatch said as itself, the proxy
+ignored, the group the UDP answer goes to, and a daemon passing over its own
+answer; and, over the six after them, a mutation of each of twelve more, every
+one caught: X25519 offered alone, a file's upload taken without its claim, the
+bytes offered summed plainly and only the prompt's sum put back, the log's
+helper and its call each given the whole target again, the answers to
+announcements unbounded, the temporary opened through a link, made without its
+mode and made without the removal before it, and the release workflow's check
+given a token that can write, and the workflow put back as one job; and, over
+the six after those, a mutation of each of thirty more, every one caught, two
+only once their test was made stronger: for the PIN file, its mode, owner and
+link checks dropped, O_NONBLOCK dropped, the file ignored, and `--pin` taken
+beside it; for the runtime directory, its mode, owner and link checks dropped,
+the check left out of `cancel` and out of the daemon, and the 0700 left out of
+`paths` and out of `store`; for the comparisons, `==` for an upload's token,
+for its session -- unseen until the secrets the timing test guesses at were
+made sixteen times longer -- and for a cancel's session, `&&` between the two,
+a length that differs answered at once, a guess compared over its own length,
+and the address left unasked; a file id named twice let through; the
+close-on-exec flag dropped, and each socket made around the helper that sets
+it; and for the generator, the clock in its place, the old reading of
+/dev/urandom, the failure of a session's token -- unseen until the test could
+fail one call of several -- of its id and of a download's session swallowed,
+and a failed call taken as a filled buffer; and, over the change after those,
+which makes a directory of this account's own 0700 where it refused it before
+and holds each file in the directory to being this account's own, a mutation
+of each of twenty-two more, every one caught, two only by what the refusal
+says: the directory left as it was, closed without a word, followed through a
+link from both halves of the check or from the descriptor's alone, closed
+where another account owns it, and closed only where others may write it; the
+name's own test for a link dropped, and for a directory, which the
+descriptor's half refuses all the same and the refusal's words alone tell
+apart; a file's link followed, another account's file read, a FIFO waited on,
+what is not a regular file read, a file passed over without a word, and each
+of the eight reads put back as it was -- status's three, share.json's, the
+decision, send's peers.json, cancel's session and share's port.json -- and the
+contract's generator left untaught; and the check left out of `cancel`, out of
+the daemon and the 0700 out of `paths`, run again under the new rule, still
+caught. Thirty runs of the unit tests, and fifteen of the timing test beside
+six busy loops on four cores, failed none. ShellCheck was clean over every
+script before the three changes, and has not been run since: it is not
+installed where the later changes, these last among them, were made, so
+`tools/check.sh` ends on that step not exercised, exit 2, every other step
+passing.
 
 Read, not run: another LocalSend implementation, on a phone or a desktop,
 among them one with its encryption on, for which LocalSend's code is read; a
 real network's multicast and its legacy scan; a real proxy; a browser other
-than curl; and JayOS's own readers of what this prints, which its suites
-hold to the vendored contract.
+than curl; a kernel whose getrandom fails, and an exec, which nothing here
+makes; and JayOS's own readers of what this prints, which its suites hold to
+the vendored contract.

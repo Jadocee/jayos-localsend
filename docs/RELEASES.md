@@ -42,24 +42,34 @@ skip, as is the loopback suite where no user namespace can be made, and a
 release goes ahead over those with them listed.
 
 `.github/workflows/release.yml` runs on the pushed tag. It holds no key and
-makes no tag: `tools/publish-release.sh verify` asks again that the tag is
-annotated, signed by a key `origin/main`'s `.github/allowed_signers` lists --
-`main`'s, never the tag's own tree's, so a tag cannot bring the key that
-signs it -- on `main`, and that `VERSION` at the tag is its version;
-`tools/check.sh` runs at the tag; `notes` writes the release's notes, the
-commits since the release before it, counting only tags that verify as
-releases; and `publish` makes the GitHub release with them.
+makes no tag, and it runs in two jobs. `check`, whose token can read and
+nothing more, has `tools/publish-release.sh verify` ask again that the tag
+is annotated, signed by a key `origin/main`'s `.github/allowed_signers`
+lists -- `main`'s, never the tag's own tree's, so a tag cannot bring the key
+that signs it -- on `main`, and that `VERSION` at the tag is its version,
+and runs `tools/check.sh` at the tag. `publish` runs once `check` has
+passed, and is the one job whose token may write: it verifies the tag
+again, `notes` writes the release's notes, the commits since the release
+before it, counting only tags that verify as releases, and `publish` makes
+the GitHub release with them. It builds nothing, so no build script of a
+crate, nor any test, runs where a token could write a release: a step can
+read its job's token out of the runner whether or not it is handed it.
 
 Ubuntu's runner has no mold, the linker the recipe builds with, so the
 workflow installs it from Ubuntu's archive before the check; without it the
 check links with Rust's own linker and lists that link as not exercised. Its
 ShellCheck is not taken from that archive, whose Ubuntu 24.04 carries 0.9.0,
 which refuses `--extended-analysis=false`: the workflow downloads the
-project's own 0.11.0 and refuses it unless its tarball has the sha256 pinned
-beside the step. And where Ubuntu's AppArmor keeps an unconfined program from
-a user namespace, the workflow lifts that for its runner, so that
-`tests/shell/test-loopback.sh` runs its daemons there rather than counting a
-skip.
+project's own 0.12.0, its newest release, and refuses it unless its tarball
+has the sha256 pinned beside the step, taken from that release's tarball.
+0.12.0 warns of two things 0.11.0 did not, and
+`tests/shell/test-packaging.sh` held both: a `cp -r`, written `cp -R` now,
+and, twice, `grep -q` at the end of a pipeline under pipefail, which leaves
+before what feeds it has finished writing and can fail the pipeline over a
+match; those two greps read to the end now. And where Ubuntu's AppArmor keeps an
+unconfined program from a user namespace, the workflow lifts that for its
+runner, so that `tests/shell/test-loopback.sh` runs its daemons there rather
+than counting a skip.
 
 Then, in JayOS, `tools/package-release.sh jayos-localsend <version> --apply`
 pins the release: it fetches the tag, verifies it against JayOS's own

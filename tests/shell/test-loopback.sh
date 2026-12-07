@@ -13,17 +13,24 @@
 # A daemon alone, started bare as JayOS's island starts it: the port it takes
 # and says, `port-free` and `pgrep -f "jayos-localsend daemon"` as
 # localsend-setup.sh and the doctor ask after it, `status`, and the device it
-# says it is. Then two daemons on one network, which find each other by
-# multicast and register with each other over HTTP; `discover`, as a third
-# device, listing both; `send` from one to the other, refused for a PIN,
-# accepted and declined through the decision file as the island writes it,
-# with a checksum, a file three chunks long, and a name already taken; and
-# `share`, the page, `prepare-download`, a download and `unshare`, against the
-# daemon serving them; and an announcement neither daemon can register with,
-# from a stand-in listening on the group's own address, which their answers
-# reach only if they are sent to the group. What each prints, and each file
-# under $RUN/localsend that JayOS's island and doctor read, is held to
-# contract/.
+# says it is; and a daemon and `discover` closing a runtime directory of their
+# own that others may write, and refusing a link, before either binds
+# anything. Then two daemons on one network, which find each other by
+# multicast and register with each other over HTTP, every socket each holds
+# closed across an exec; `discover`, as a third device, listing both; `send`
+# from one to the other, refused for a PIN, accepted and declined through the
+# decision file as the island writes it, with a checksum, a file three chunks
+# long, a name already taken, the PIN read from a file, and a decision that is
+# a link passed over; `share`, the page, `prepare-download`, a download and
+# `unshare`, against the daemon serving them, beta's debug log read for what
+# it names, and a share's ids made with /dev/urandom out of reach; curl as a
+# sender, offering sizes that would make the prompt small, uploading one file
+# twice and naming one file twice; an announcement neither daemon can register
+# with, from a stand-in listening on the group's own address, which their
+# answers reach only if they are sent to the group; and a burst of three
+# hundred announcements, over which alpha's threads are counted. What each
+# prints, and each file under $RUN/localsend that JayOS's island and doctor
+# read, is held to contract/.
 #
 # A NETWORK OF ITS OWN. The daemon joins 224.0.0.167 and announces the machine
 # there, and discover's subnet scan probes the networks it is on: run on the
@@ -183,7 +190,7 @@ prefix() {
             XDG_CONFIG_HOME="$WORK/$device/config")
     case $device in
         alpha) PREFIX+=(LOCALSEND_DIR="$WORK/alpha/received") ;;
-        beta)  PREFIX+=(LOCALSEND_PIN=2468) ;;
+        beta)  PREFIX+=(LOCALSEND_PIN=2468 LOCALSEND_DEBUG=) ;;
     esac
 }
 run_as() { # run_as <device> <args...>: stdout to $WORK/out, stderr to $WORK/err, the status echoed
@@ -267,6 +274,48 @@ else
 fi
 
 echo
+echo "a daemon and discover, over a runtime directory open to others, and over a link"
+# QS_RUN_LOCALSEND naming a directory of this account's own that others may
+# write, as an earlier version made it under a umask of 002: each makes it
+# 0700, says so once on stderr, and goes on. Naming a link, each refuses
+# before it binds or joins anything. Under a timeout, so that one which did
+# not refuse ends rather than holds the suite.
+OPEN_RUN="$WORK/open-run"
+mkdir "$OPEN_RUN" && chmod 777 "$OPEN_RUN"
+closed_line() { printf 'jayos-localsend: the runtime directory %s was open to other accounts (mode %s), so it was made 0700' "$OPEN_RUN" "$1"; }
+prefix solo
+"${PREFIX[@]}" QS_RUN_LOCALSEND="$OPEN_RUN" "$BIN" daemon --no-scan >"$WORK/open.out" 2>"$WORK/open.err" &
+DAEMONS+=("$!")
+OPEN_DAEMON=$!
+if until_true 50 test -s "$OPEN_RUN/port.json"; then
+    check "a daemon over its own directory at 777: made 0700, said once, and listening, its port written there" \
+        "700|1|$DEFAULT" \
+        "$(stat -c %a "$OPEN_RUN")|$(grep -cxF "$(closed_line 0777)" "$WORK/open.err")|$(jq -r .port "$OPEN_RUN/port.json")"
+else
+    bad "a daemon over its own directory at 777 wrote no port.json: $(head -c 300 "$WORK/open.err")"
+fi
+kill "$OPEN_DAEMON" 2>/dev/null
+wait "$OPEN_DAEMON" 2>/dev/null
+chmod 770 "$OPEN_RUN"
+prefix solo
+timeout 10 "${PREFIX[@]}" QS_RUN_LOCALSEND="$OPEN_RUN" "$BIN" discover --no-scan --timeout 1 >"$WORK/out" 2>"$WORK/err"
+ST=$?
+check "discover over it at 770: made 0700, said once, and a list printed" "0|700|1|array" \
+    "$ST|$(stat -c %a "$OPEN_RUN")|$(grep -cxF "$(closed_line 0770)" "$WORK/err")|$(jq -r type "$WORK/out" 2>/dev/null)"
+
+chmod 777 "$OPEN_RUN"
+ln -s "$OPEN_RUN" "$WORK/linked-run"
+for verb in daemon discover; do
+    prefix solo
+    timeout 10 "${PREFIX[@]}" QS_RUN_LOCALSEND="$WORK/linked-run" "$BIN" "$verb" --no-scan >"$WORK/out" 2>"$WORK/err"
+    ST=$?
+    check "$verb over a link: exit 1 at once, one envelope, saying so, and what it leads to left open" "1|1|1|777" \
+        "$ST|$(docs "$WORK/out")|$(jq -r .error "$WORK/out" | grep -c "^the runtime directory $WORK/linked-run is a link, not a directory")|$(stat -c %a "$OPEN_RUN")"
+done
+ST=$(run_as solo port-free "$DEFAULT")
+check "having bound nothing" "0" "$ST"
+
+echo
 echo "two daemons on one network, each finding the other"
 python3 -I "$NET" hold "$DEFAULT" > "$WORK/held" 2>"$WORK/held.err" &
 DAEMONS+=("$!")
@@ -297,6 +346,23 @@ else
     bad "the two daemons did not find each other: $(cat "$A/peers.json" "$B/peers.json" 2>&1 | head -c 600)"
 fi
 check "peers.json's keys are peers-keys.txt's" "$(listed "$CONTRACT/peers-keys.txt")" "$(keys_of "$A/peers.json")"
+
+# Every socket a daemon holds is closed across an exec: O_CLOEXEC, 02000000
+# in the octal flags /proc gives each descriptor. The group's socket is made
+# through libc, where std makes the rest with it.
+sockets_open_across_exec() { # sockets_open_across_exec <pid>: "N|fd:flags ..." of its sockets
+    local fd flags n=0 open=""
+    for fd in /proc/"$1"/fd/*; do
+        [[ "$(readlink "$fd" 2>/dev/null)" == socket:* ]] || continue
+        n=$((n + 1))
+        flags=$(sed -n 's/^flags:[[:space:]]*//p' "/proc/$1/fdinfo/${fd##*/}" 2>/dev/null)
+        (( 8#${flags:-0} & 8#2000000 )) || open+="${fd##*/}:${flags:-?} "
+    done
+    printf '%s|%s' "$n" "$open"
+}
+HELD=$(sockets_open_across_exec "${PID_OF[alpha]}")
+check "every socket alpha holds, its listener and the group's among them, is closed across an exec" \
+    "yes|" "$( (( ${HELD%%|*} >= 3 )) && echo yes || echo "no, ${HELD%%|*} sockets")|${HELD#*|}"
 jq --arg f "$FB" '.peers[] | select(.fingerprint == $f)' "$A/peers.json" > "$WORK/beta-seen" 2>/dev/null
 check "and a peer's keys are peer-keys.txt's, in its order" "$(listed "$CONTRACT/peer-keys.txt")" "$(keys_of "$WORK/beta-seen")"
 check "beta, as alpha has it: its name, the network's address, its own port, plain http, a desktop" \
@@ -384,11 +450,41 @@ send_to alpha "$FB" accept "$WORK/note.txt" --pin 2468
 check "the same file again: sent, and kept beside the first under the next free name" "0|same" \
     "$(cat "$WORK/send.status")|$(cmp -s "$WORK/note.txt" "$INBOX/note (1).txt" && echo same)"
 
+# The PIN from a file of alpha's own, which no other account can read, where
+# --pin's is in argv for every account to.
+printf '2468\n' > "$WORK/pin"
+chmod 600 "$WORK/pin"
+send_to alpha "$FB" accept "$WORK/note.txt" --pin-file "$WORK/pin"
+check "with --pin-file, a file holding beta's PIN: sent, and kept under the next name again" "0|same" \
+    "$(cat "$WORK/send.status")|$(cmp -s "$WORK/note.txt" "$INBOX/note (2).txt" && echo same)"
+
 send_to alpha "$FB" decline "$WORK/note.txt" --pin 2468
 check "declined: the send exits 1, saying so" '1|{"error":"the peer declined the transfer","ok":false}' \
     "$(cat "$WORK/send.status")|$(cat "$WORK/send.out")"
 check "beta's state says declined, from alpha" "declined|alpha" "$(jq -r '[.state, .peer] | join("|")' "$B/state.json" 2>/dev/null)"
-check "and nothing more is in its inbox" "big.bin|note (1).txt|note.txt" "$(cd "$INBOX" && ls | paste -sd'|' -)"
+check "and nothing more is in its inbox" "big.bin|note (1).txt|note (2).txt|note.txt" "$(cd "$INBOX" && ls | paste -sd'|' -)"
+
+# A decision that is a link is no answer of the island's, though it leads to
+# an accept: beta passes over it, says so once, and waits on for the island's
+# own -- here a decline. Followed, it would have taken the transfer at once.
+printf 'accept' > "$WORK/accept-elsewhere"
+rm -f "${B:?}/state.json"
+prefix alpha
+"${PREFIX[@]}" "$BIN" send "$FB" "$WORK/note.txt" --pin 2468 >"$WORK/send.out" 2>"$WORK/send.err" &
+SENDER=$!
+WAITED=""
+if until_true 100 grep -qs '"state": "pending"' "$B/state.json"; then
+    ln -s "$WORK/accept-elsewhere" "$B/decision"
+    sleep 1
+    WAITED=$(jq -r .state "$B/state.json" 2>/dev/null)
+    rm -f "${B:?}/decision"
+    printf 'decline' > "$B/decision"
+fi
+wait "$SENDER"
+ST=$?
+check "a decision that is a link to an accept: passed over, said, and the prompt waits on for the island's" \
+    "pending|1|1" \
+    "$WAITED|$ST|$(grep -cxF "warning: ignoring $B/decision: it is a link, and nothing in the runtime directory is read through one" "$WORK/beta/daemon.err")"
 
 send_to beta "$FA" accept "$WORK/note.txt"
 check "from beta to alpha, which asks no PIN: sent, into alpha's LOCALSEND_DIR" \
@@ -396,6 +492,66 @@ check "from beta to alpha, which asks no PIN: sent, into alpha's LOCALSEND_DIR" 
     "$(cat "$WORK/send.status")|$(cat "$WORK/send.out")|$(cmp -s "$WORK/note.txt" "$RECEIVED/note.txt" && echo same)"
 check "every state the island was shown is one states.txt lists" "" \
     "$(for f in "$A/state.json" "$B/state.json"; do jq -r .state "$f"; done | grep -vxF -f <(grep -vE '^[[:space:]]*(#|$)' "$CONTRACT/states.txt"))"
+
+echo
+echo "a sender whose sizes would make the prompt small"
+# One file at i64's largest size, and one at its negative plus twelve: summed
+# as they came, the prompt said twelve bytes, and the first file could then
+# be sent as large as its size allowed. Declined once it is read.
+OFFER='{"info":{"alias":"curl","fingerprint":"curl"},"files":{"f1":{"id":"f1","fileName":"huge.bin","size":9223372036854775807},"f2":{"id":"f2","fileName":"less.bin","size":-9223372036854775795}}}'
+rm -f "$A/state.json" "$WORK/pending"
+curl -s --noproxy '*' --max-time 30 -o /dev/null -w '%{http_code}' -X POST \
+    -H 'Content-Type: application/json' --data "$OFFER" \
+    "http://127.0.0.1:$PA/api/localsend/v2/prepare-upload" > "$WORK/offered.status" &
+OFFERING=$!
+if until_true 100 grep -qs '"state": "pending"' "$A/state.json"; then
+    cp "$A/state.json" "$WORK/pending"
+    printf 'decline' > "$A/decision"
+fi
+wait "$OFFERING"
+check "the prompt names the bytes no file may exceed, and the offer is declined" "9223372036854775807|403" \
+    "$(jq -r .bytes "$WORK/pending" 2>/dev/null)|$(cat "$WORK/offered.status")"
+
+echo
+echo "an accepted sender, uploading one file twice"
+# curl as the sender, so a file can be sent again: alpha is offered two files,
+# accepts through its decision file, and is then sent the first one twice.
+# A token is good for one upload of its file, so the second is refused and
+# nothing more lands; without that, every repeat was kept beside the last.
+OFFER='{"info":{"alias":"curl","version":"2.1","deviceModel":"Linux","deviceType":"desktop","fingerprint":"curl","port":53317,"protocol":"http","download":false},"files":{"f1":{"id":"f1","fileName":"twice.txt","size":5,"fileType":"text/plain"},"f2":{"id":"f2","fileName":"other.txt","size":5,"fileType":"text/plain"}}}'
+rm -f "$A/state.json"
+curl -s --noproxy '*' --max-time 30 -o "$WORK/granted" -w '%{http_code}' -X POST \
+    -H 'Content-Type: application/json' --data "$OFFER" \
+    "http://127.0.0.1:$PA/api/localsend/v2/prepare-upload" > "$WORK/granted.status" &
+OFFERING=$!
+until_true 100 grep -qs '"state": "pending"' "$A/state.json" && printf 'accept' > "$A/decision"
+wait "$OFFERING"
+SID=$(jq -r .sessionId "$WORK/granted" 2>/dev/null)
+upload() { # upload <file id>: five bytes, as the file the offer named
+    http "http://127.0.0.1:$PA/api/localsend/v2/upload?sessionId=$SID&fileId=$1&token=$(jq -r ".files.$1" "$WORK/granted")" \
+        -X POST -H 'Content-Type: application/octet-stream' --data-binary hello
+}
+check "alpha grants a session with a token for each file" "200|f1 f2" \
+    "$(cat "$WORK/granted.status")|$(keys_of "$WORK/granted" .files)"
+ST=$(upload f1)
+check "the first file's upload: 200, and it is in alpha's LOCALSEND_DIR" "200|hello" "$ST|$(cat "$RECEIVED/twice.txt" 2>&1)"
+ST=$(upload f1)
+check "the same file again, with its token: 403, as LocalSend answers it, and no second copy" \
+    '403|{"message":"Invalid token or IP address"}|twice.txt' \
+    "$ST|$(jq -c . "$WORK/body")|$(cd "$RECEIVED" && ls twice* | paste -sd'|' -)"
+ST=$(upload f2)
+check "the other file still arrives, and with it the transfer" "200|received|2" \
+    "$ST|$(until_true 50 grep -qs '"state": "received"' "$A/state.json"; jq -r '[.state, .total] | map(tostring) | join("|")' "$A/state.json")"
+
+echo
+echo "a sender naming one file twice"
+# One id twice in files was two files under one id: the session granted for
+# them could never complete, and held receiving shut to every other sender
+# until it was left idle for five minutes. It is a body that cannot be read.
+OFFER='{"info":{"alias":"curl","fingerprint":"curl"},"files":{"f1":{"id":"f1","fileName":"once.txt","size":5},"f1":{"id":"f1","fileName":"twice.txt","size":5}}}'
+ST=$(http "http://127.0.0.1:$PA/api/localsend/v2/prepare-upload" -X POST -H 'Content-Type: application/json' --data "$OFFER")
+check "400, Invalid body, at once, and nothing asked: alpha's state still says received" \
+    '400|{"message":"Invalid body"}|received' "$ST|$(jq -c . "$WORK/body")|$(jq -r .state "$A/state.json")"
 
 echo
 echo "share, from beta to a browser, behind beta's PIN"
@@ -406,6 +562,8 @@ check "naming the file, asking the PIN beta receives with, and no address, loopb
     '["big.bin"]|true|[]' "$(jq -c .files "$WORK/out")|$(jq -c .pin "$WORK/out")|$(jq -c .urls "$WORK/out")"
 SUMMARY=$(jq -c . "$WORK/out")
 check "share.json's keys are share-keys.txt's, in its order" "$(listed "$CONTRACT/share-keys.txt")" "$(keys_of "$B/share.json")"
+check "and share.json, where a share's own PIN is kept, and state.json are their owner's alone" "600|600" \
+    "$(stat -c %a "$B/share.json")|$(stat -c %a "$B/state.json")"
 ST=$(run_as beta status)
 check "status carries the same as its share" "0|$SUMMARY" "$ST|$(jq -c .share "$WORK/out")"
 ST=$(http "http://127.0.0.1:$PB/api/localsend/v2/info")
@@ -429,6 +587,9 @@ ST=$(http "http://127.0.0.1:$PB/api/localsend/v2/download?sessionId=$SESSION&fil
 check "and the download is the file, byte for byte, as an attachment named for it" "200|same|1" \
     "$ST|$(cmp -s "$WORK/body" "$WORK/big.bin" && echo same)|$(grep -c 'Content-Disposition: attachment; filename="big.bin"' "$WORK/head")"
 
+check "beta's debug log names each request by its path, never by its PIN, token or session" "yes|0" \
+    "$(grep -qs ' POST /api/localsend/v2/prepare-download$' "$WORK/beta/daemon.err" && echo yes)|$(grep -cE 'pin=|token=|sessionId=' "$WORK/beta/daemon.err")"
+
 ST=$(run_as beta unshare)
 check "unshare: exit 0, said, and share.json gone" '0|{"message":"stopped sharing","ok":true}|absent' \
     "$ST|$(cat "$WORK/out")|$(present "$B/share.json")"
@@ -438,6 +599,23 @@ ST=$(http "http://127.0.0.1:$PB/")
 check "the page says nothing is shared" "404|1" "$ST|$(grep -c 'Nothing is shared from this computer right now.' "$WORK/body")"
 ST=$(http "http://127.0.0.1:$PB/api/localsend/v2/info")
 check "and beta no longer offers the download API" "200|false" "$ST|$(jq -r .download "$WORK/body")"
+
+# getrandom(2) needs no file: with /dev/urandom reading nothing, in a mount
+# namespace of the command's own, a share's ids are made all the same, and
+# nothing is said of weaker ones, which a clock made where it could not be
+# read.
+if unshare --mount -- sh -c 'mount --bind /dev/null /dev/urandom' 2>/dev/null; then
+    prefix beta
+    unshare --mount -- sh -c 'mount --bind /dev/null /dev/urandom && exec "$@"' _ \
+        "${PREFIX[@]}" "$BIN" share "$WORK/note.txt" >"$WORK/out" 2>"$WORK/err"
+    ST=$?
+    UUID='^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+    check "share with /dev/urandom reading nothing: exit 0, its two ids made, and nothing said" "0|2|" \
+        "$ST|$(jq -r '.id, (.files | keys_unsorted[])' "$B/share.json" 2>/dev/null | grep -cE "$UUID")|$(cat "$WORK/err")"
+    run_as beta unshare >/dev/null
+else
+    skip "ids made with /dev/urandom out of reach not exercised: /dev/null could not be bound over it here"
+fi
 
 echo
 echo "cancel, as alpha, with nothing in flight"
@@ -465,6 +643,31 @@ check "and beta the same" "beta|$PB" "$(answered "$FB")"
 [[ -s "$WORK/answers.err" ]] && printf '         the stand-in said: %s\n' "$(head -c 300 "$WORK/answers.err")"
 check "neither lists itself, though its answer comes back to it through the group" "no|no" \
     "$(found "$A" "$FA" && echo yes || echo no)|$(found "$B" "$FB" && echo yes || echo no)"
+
+echo
+echo "a burst of announcements, answered by a bounded number of threads"
+# Three hundred devices announce at once, each naming a port that listens
+# and never accepts, so every answer -- a register with the announcer --
+# waits out its timeout in a thread of its own. Unbounded, alpha held one
+# thread for each; it answers a bounded number, and the rest go unanswered.
+python3 -I "$NET" listen > "$WORK/silent" 2>"$WORK/silent.err" &
+DAEMONS+=("$!")
+if until_true 50 test -s "$WORK/silent"; then
+    python3 -I "$NET" flood "$GROUP" "$DEFAULT" 300 "$(cat "$WORK/silent")" 2>"$WORK/flood.err"
+    PEAK=0
+    for _ in $(seq 15); do
+        n=$(find "/proc/${PID_OF[alpha]}/task" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
+        (( n > PEAK )) && PEAK=$n
+        sleep 0.1
+    done
+    # Heard, not merely sent: the kernel drops what a full receive buffer
+    # cannot hold, and the peer table keeps 256, so a hundred is the floor.
+    HEARD=$(jq '[.peers[] | select(.fingerprint | startswith("flood-"))] | length' "$A/peers.json" 2>/dev/null)
+    check "alpha heard over a hundred of them, and its threads stayed a few dozen at most" "yes|yes" \
+        "$( (( ${HEARD:-0} > 100 )) && echo yes || echo "no, ${HEARD:-none}")|$( (( PEAK > 0 && PEAK <= 40 )) && echo yes || echo "no, $PEAK threads")"
+else
+    bad "a port that listens and never accepts could not be held: $(cat "$WORK/silent.err")"
+fi
 
 for device in alpha beta; do
     check "$device's daemon ran to the end, and is stopped by the suite, not by a fault" "running" \
