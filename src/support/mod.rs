@@ -8,7 +8,9 @@
 //! its `rust/crates/jayos-net/src/sha256.rs`, and `now_unix` below is
 //! jayos-core's `lib.rs`'s, all at JayOS commit abfe1c6b, copied whole with
 //! their tests when the LocalSend command moved out of that tree into this
-//! repository. A git dependency on JayOS's workspace would make this
+//! repository. `testdir`, the tests' directory that goes when the test is done,
+//! is jayos-core's `testdir.rs` from JayOS commit 006360d8, its header
+//! this repository's own. A git dependency on JayOS's workspace would make this
 //! repository's build depend on the one it moved out of -- the coupling the
 //! move exists to remove -- and jayos-todoist, the package Todoist's command
 //! moved into from the same crate, made the same choice for the same reason,
@@ -68,6 +70,7 @@ pub mod paths;
 pub mod sha256;
 pub mod store;
 pub mod sysfs;
+pub mod testdir;
 
 /// Seconds since the Unix epoch.
 ///

@@ -130,11 +130,8 @@ mod tests {
     // perhaps one run in three, reporting a bug in write_atomic that was
     // really a bug in the test. Cargo runs tests in one process on many
     // threads, so "unique per process" is not unique at all.
-    fn tmpdir(test: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("qs-core-store-{}-{test}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+    fn tmpdir(test: &str) -> crate::support::testdir::TestDir {
+        crate::support::testdir::TestDir::named("qs-core-store", test)
     }
 
     #[test]
