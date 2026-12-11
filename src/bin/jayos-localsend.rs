@@ -6840,12 +6840,10 @@ mod tests {
 
     // ── the download API (spec 5) ────────────────────────────────────────────
 
-    /// A directory of the test's own, gone before it starts.
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("qs-localsend-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("a scratch directory");
-        dir
+    /// A directory of the test's own, gone before it starts and after it
+    /// ends.
+    fn scratch(name: &str) -> jayos_localsend::support::testdir::TestDir {
+        jayos_localsend::support::testdir::TestDir::named("qs-localsend", name)
     }
 
     fn server_with(share_file: PathBuf, pin: &str) -> Arc<Server> {
