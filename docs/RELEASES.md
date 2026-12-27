@@ -93,6 +93,8 @@ For each release: raise `VERSION` (and `Cargo.toml` and the checkout recipe's
 `tools/package-release.sh jayos-localsend <version> --apply`.
 
 The first is 1.0.0: the command as it left JayOS, unchanged in what it does.
+1.0.1 changes nothing the command does: its tests take their directories away
+when they end.
 Until it is made and pinned, JayOS's recipe pins none and JayOS cannot build
 this package.
 
