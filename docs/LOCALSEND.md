@@ -186,8 +186,8 @@ component reduced to a safe name and twelve deep at most, beside a file of the
 same name as `name (1).ext` rather than over it, and refused if the path
 resolves outside the directory. While it arrives it is
 `.jayos-localsend-<uuid>.part` in the download directory itself, or in its own
-folder where that is another filesystem, and takes its name once every byte is
-on the disk, by a rename that never goes over a file (`renameat2` with
+folder where that is mounted there on its own, and takes its name once every
+byte is on the disk, by a rename that never goes over a file (`renameat2` with
 RENAME_NOREPLACE, or, on a filesystem without it, over an empty file made to
 hold the name). So a file under its own name is a whole one, however the
 daemon ended. A body short of its size, or one whose SHA-256 is not the one

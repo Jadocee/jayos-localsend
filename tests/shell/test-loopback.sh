@@ -27,10 +27,11 @@
 # sender, offering sizes that would make the prompt small, uploading one file
 # twice and naming one file twice; an announcement neither daemon can register
 # with, from a stand-in listening on the group's own address, which their
-# answers reach only if they are sent to the group; and a burst of three
-# hundred announcements, over which alpha's threads are counted. What each
-# prints, and each file under $RUN/localsend that JayOS's island and doctor
-# read, is held to contract/.
+# answers reach only if they are sent to the group; a burst of three hundred
+# announcements, over which alpha's threads are counted; and a receive cut
+# short by its sender and by its daemon, with one into a folder that is a bind
+# mount. What each prints, and each file under $RUN/localsend that JayOS's
+# island and doctor read, is held to contract/.
 #
 # A NETWORK OF ITS OWN. The daemon joins 224.0.0.167 and announces the machine
 # there, and discover's subnet scan probes the networks it is on: run on the
@@ -780,6 +781,21 @@ ST=$(http "http://127.0.0.1:$API_AT/cancel?sessionId=$(jq -r .sessionId "$WORK/g
 check "a sender that fails and then cancels: the state still says failed" "200|failed" "$ST|$(jq -r .state "$SOLO/state.json")"
 check "and the next device is asked about at once" "200" "$(offer 192.0.2.1)"
 ST=$(http "http://192.0.2.1:$API_AT/cancel?sessionId=$(jq -r .sessionId "$WORK/granted")" -X POST)
+
+# A folder bound from elsewhere on the same filesystem is on the same device,
+# and no rename goes into it from outside it.
+mkdir -p "$SOLO_IN/Trip" "$WORK/elsewhere"
+if mount --bind "$WORK/elsewhere" "$SOLO_IN/Trip" 2>/dev/null; then
+    ST=$(offer 127.0.0.1)
+    ST+="|$(http "http://127.0.0.1:$API_AT/upload?sessionId=$(jq -r .sessionId "$WORK/granted")&fileId=f1&token=$(jq -r .files.f1 "$WORK/granted")" \
+        -X POST -H 'Expect:' --data-binary "@$WORK/four.bin")"
+    check "a file for a folder that is a bind mount arrives, and nothing is left beside it" "200|200|same|./Trip/four.bin" \
+        "$ST|$(cmp -s "$WORK/four.bin" "$WORK/elsewhere/four.bin" && echo same)|$(arrived)"
+    umount "$SOLO_IN/Trip"
+    rm -f "${WORK:?}/elsewhere/four.bin"
+else
+    skip "a folder that is a bind mount not exercised: nothing can be bound here"
+fi
 
 ST=$(offer 127.0.0.1)
 trickle

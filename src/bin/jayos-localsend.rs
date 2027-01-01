@@ -1302,6 +1302,27 @@ fn rename_over_reserved(from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
+/// The filesystem a directory is on, and the mount it is reached through: what
+/// a rename stays inside. A folder bound from the same filesystem differs in
+/// the mount alone, and each of its files was refused once the last byte of it
+/// had arrived. A kernel older than 5.8 says no mount, and gives 0 for both.
+fn mounted_at(dir: &Path) -> io::Result<(u32, u32, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = CString::new(dir.as_os_str().as_bytes())?;
+    let mut said = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: the path is a NUL-terminated string that outlives the call, and
+    // the buffer is the size of the structure it is filled as.
+    let result = unsafe {
+        libc::statx(libc::AT_FDCWD, path.as_ptr(), 0, libc::STATX_MNT_ID, said.as_mut_ptr())
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call filled it, and zeroes are valid for every field it left.
+    let said = unsafe { said.assume_init() };
+    Ok((said.stx_dev_major, said.stx_dev_minor, said.stx_mnt_id))
+}
+
 /// What a file that is still arriving is called: hidden, and `.part`, either
 /// side of a uuid. A name only this program makes, so the ones a daemon left
 /// behind can be told from anybody else's (`remove_leftovers`).
@@ -1332,12 +1353,10 @@ impl Partial {
     ///
     /// In `root` itself wherever a rename can reach `parent` from there, so
     /// that what a daemon leaves is in one directory and can be found without
-    /// walking everything under it. A folder that is another filesystem is the
+    /// walking everything under it. A folder mounted there on its own is the
     /// exception, and holds its own.
     fn new(root: &Path, parent: &Path) -> io::Result<Partial> {
-        use std::os::unix::fs::MetadataExt;
-        let device = |dir: &Path| fs::metadata(dir).map(|meta| meta.dev());
-        let dir = if device(root)? == device(parent)? { root } else { parent };
+        let dir = if mounted_at(root)? == mounted_at(parent)? { root } else { parent };
         let path = dir.join(format!("{PART_PREFIX}{}{PART_SUFFIX}", uuid4()?));
         let file = fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
         // Held while it is arriving, so that another daemon starting over the
