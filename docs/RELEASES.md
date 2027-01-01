@@ -94,7 +94,10 @@ For each release: raise `VERSION` (and `Cargo.toml` and the checkout recipe's
 
 The first is 1.0.0: the command as it left JayOS, unchanged in what it does.
 1.0.1 changes nothing the command does: its tests take their directories away
-when they end.
+when they end. 1.1.0 names a file received on its own in `received`, keeps one
+that is still arriving under a name that says so, lets a sender start again
+after a failure, ends an upload on silence rather than on its length, waits
+for a network rather than ending without one, and says what `cancel` can end.
 Until it is made and pinned, JayOS's recipe pins none and JayOS cannot build
 this package.
 
