@@ -626,9 +626,10 @@ fi
 
 echo
 echo "cancel, as alpha, with nothing in flight"
+BEFORE=$(cat "$A/state.json")
 ST=$(run_as alpha cancel)
-check "exit 0, said, and alpha's state says cancelled" '0|{"message":"cancelled","ok":true}|cancelled' \
-    "$ST|$(cat "$WORK/out")|$(jq -r .state "$A/state.json")"
+check "exit 0, saying there is no upload to cancel, and alpha's state left as it was" '0|1|same' \
+    "$ST|$(jq -r .message "$WORK/out" | grep -c '^there is no upload under way to cancel')|$([[ "$(cat "$A/state.json")" == "$BEFORE" ]] && echo same)"
 check "and its envelope carries only keys reply-keys.txt names" "" "$(unlisted_keys "$CONTRACT/reply-keys.txt" "$WORK/out")"
 
 echo

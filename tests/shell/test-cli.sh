@@ -344,9 +344,40 @@ else
     skip "send to a peer that does not answer, and cancel over its session, not exercised: no port could be held to find a free one"
 fi
 rm -f "$LS_RUN/peers.json"
+# With no session recorded there is nothing it can stop, and a transfer may
+# still be going: a send waiting to be answered, or one arriving. It said
+# cancelled over both, to the person and to the island.
+printf '{"state":"receiving","peer":"phone","percent":40,"updated":7}\n' > "$LS_RUN/state.json"
 ST=$(run cancel)
-check "cancel with nothing to cancel: exit 0, said" '0|{"message":"cancelled","ok":true}' "$ST|$(cat "$WORK/out")"
-check "and the state the island reads says cancelled" "cancelled" "$(jq -r .state "$LS_RUN/state.json" 2>/dev/null)"
+check "cancel with no upload to cancel: exit 0, saying so and how a send still waiting is stopped" \
+    '0|{"message":"there is no upload under way to cancel. A send still waiting for an answer is stopped with Ctrl+C in its own terminal","ok":true}' \
+    "$ST|$(cat "$WORK/out")"
+check "and the state the island reads is left as it was" "receiving" "$(jq -r .state "$LS_RUN/state.json" 2>/dev/null)"
+
+echo
+echo "send, to a peer that accepts and then goes wrong"
+# However an accepted send ends, it ends the same way: the island told it
+# failed, the peer told it is over, and no session left for a later cancel.
+for fault in unknown fails; do
+    : > "$WORK/fault.log"
+    if ! hold peer "$WORK/fault.log" "$fault"; then
+        skip "send to a peer that goes wrong ($fault) not exercised: python could not start the receiver"
+        continue
+    fi
+    printf '{"peers":[{"alias":"desk","fingerprint":"f3","address":"127.0.0.1","port":%s,"protocol":"http"}],"updated":1}\n' \
+        "$HELD_PORT" > "$LS_RUN/peers.json"
+    ST=$(run send desk "$WORK/note.txt")
+    case $fault in
+        unknown) why="the peer returned a token for a file that was not offered: never-offered" said=$why ;;
+        fails)   why="HTTP 500" said="upload of note.txt failed: HTTP 500" ;;
+    esac
+    check "$fault: exit 1, saying why, and the island's state says the same" "1|$said|failed|desk|$why" \
+        "$ST|$(jq -r .error "$WORK/out")|$(jq -r '[.state, .peer, .error] | join("|")' "$LS_RUN/state.json")"
+    check "the peer is told it is over, and no session is left" "/api/localsend/v2/cancel|absent" \
+        "$(tail -n 1 "$WORK/fault.log" | cut -d' ' -f1)|$([[ -e "$LS_RUN/session" ]] && echo present || echo absent)"
+    release "$LAST_HELD"
+done
+rm -f "$LS_RUN/peers.json"
 
 echo
 echo "send and cancel, with a proxy for the web in the environment"
@@ -446,7 +477,7 @@ while IFS='|' read -r mode args status answer; do
         "$ST|$(stat -c %a "$OPEN")|$(grep -cxF "jayos-localsend: the runtime directory $OPEN was open to other accounts (mode 0$mode), so it was made 0700" "$WORK/err")|$(jq -r '.message // .error // (.peers | length)' "$WORK/out" | cut -c1-24)"
 done <<CASES
 777|status|0|0
-770|cancel|0|cancelled
+770|cancel|0|there is no upload under
 755|unshare|0|nothing was shared
 777|share $WORK/note.txt|1|LocalSend is not running
 777|send phone $WORK/note.txt|1|no peer matching 'phone'

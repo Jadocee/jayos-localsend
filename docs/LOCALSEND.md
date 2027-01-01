@@ -44,7 +44,7 @@ getrandom(2), and none is made where it fails.
 | `daemon [--interval S] [--stale S] [--no-scan]` | JayOS's island, which starts it bare while LocalSend is on | nothing while it runs | runs until stopped; 1 where it cannot join the discovery group |
 | `discover [-t S \| --timeout S] [--no-scan]` | `localsend-send.sh`, which picks a device from it | a list of peers | 0, or 1 where it cannot join the group |
 | `send <peer> <file>... [--pin N \| --pin-file PATH] [--checksum]` | `localsend-send.sh`, with a fingerprint | the envelope | 0 sent, 1 not |
-| `cancel` | a person | the envelope | 0 |
+| `cancel` | a person | the envelope | 0, with or without an upload to cancel |
 | `status` | the LocalSend page | `{state, peers, port, share}` | 0 |
 | `share <file>... [--pin N \| --pin-file PATH] [--minutes M] [--checksum]` | a person | what is offered | 0, or 1 |
 | `unshare` | a person | the envelope | 0, or 1 where share.json cannot be removed |
@@ -246,15 +246,23 @@ anywhere. It offers each file by its name, size, a type from its extension
 and, with `--checksum`, its SHA-256; asks with `prepare-upload` and the PIN
 `--pin` or `--pin-file` gives, waiting seventy seconds for the person on the
 other side; and uploads each file the peer accepted, in the peer's order,
-streamed, with fifteen minutes for each. Each answer the protocol defines is
+streamed. Nothing bounds how long a file takes: each had fifteen minutes, and
+one that needed longer failed at the same place every time. What ends an
+upload is silence: ten seconds to be reached, sixty to take the next bytes,
+which is what receiving gives a sender, and five minutes to answer once it has
+them all, since a receiver may be checking a hash. Each answer the protocol defines is
 said as itself: a PIN wanted or wrong, a decline, a peer busy, too many
 tries. It writes state.json as it goes -- `pending` with `direction` `send`,
-`sending` with a percentage, `sent` or `failed` -- and the session to
-`session`, which `cancel` reads to tell the peer and which `send` removes
-once every file has gone. **Run**:
+`sending` with a percentage, `sent` or `failed` -- and the session to `session`, which `cancel` reads to tell the peer and
+which `send` removes however the transfer ends. One that fails once the peer
+has accepted is `failed`, and the peer is sent a `cancel`, so that it does not
+hold its place for a transfer that is over. **Run**:
 `test-loopback.sh`, between two daemons both ways, and `test-cli.sh`, a peer
-never discovered, one named by a host name, a file that is not there and a
-peer that does not answer.
+never discovered, one named by a host name, a file that is not there, a peer that does not answer, one that answers every
+upload with an error and one that grants a file it was not offered; and the
+unit tests of an upload slower in all than the silence allowed, which
+arrives, and of a peer that stops reading, over `http` and `https`, which
+ends it.
 
 **The PIN on the command line.** `--pin N` puts the PIN in argv, which every
 account on the machine can read while the command runs, through
@@ -280,9 +288,12 @@ share whose PIN comes from a file, kept in share.json, a file at 0644 and
 one at 0640 refused, a link, another account's and a missing one; and
 `test-loopback.sh`, a send to beta with its PIN read from a file.
 
-`cancel` tells the peer in `session` the transfer is over, where there is one,
-and gives up waiting after five seconds; it says `cancelled` either way.
-**Run**: `test-cli.sh`, with no session and with a peer that does not answer.
+`cancel` tells the peer in `session` the transfer is over, gives up waiting
+after five seconds, and says `cancelled`. With no session there is no upload
+it can end, so it says that, and that a send still waiting for an answer is
+stopped with Ctrl+C in its own terminal, and writes nothing: a transfer
+arriving goes on, and is not its to end. **Run**: `test-cli.sh`, with no
+session and with a peer that does not answer.
 
 **A peer that announces `https`** -- a LocalSend app with its encryption on,
 which is its default -- is reached through TLS that holds it to the

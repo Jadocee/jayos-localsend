@@ -8,7 +8,7 @@
 //!     jayos-localsend daemon              discovery + HTTP server (the normal mode)
 //!     jayos-localsend discover [-t N]     one-shot peer scan, as JSON
 //!     jayos-localsend send <peer> <file>... [--pin N | --pin-file PATH] [--checksum]
-//!     jayos-localsend cancel              abort the session in progress
+//!     jayos-localsend cancel              end the upload under way
 //!     jayos-localsend status              current state, as JSON
 //!     jayos-localsend share [--pin N | --pin-file PATH] [--minutes M] [--checksum] <file>...
 //!                                         offer files to a browser (spec 5)
@@ -179,10 +179,21 @@ const SCAN_TIMEOUT: Duration = Duration::from_millis(400);
 const SCAN_WORKERS: usize = 64;
 
 /// The sender's own deadlines. prepare-upload has to outlast the receiver's
-/// decision prompt; an upload is a whole file over a link of unknown speed.
+/// decision prompt.
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(70);
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(900);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// An upload's deadlines, none of them on its length: it is a whole file over
+/// a link of unknown speed, and the fifteen minutes one request was given
+/// ended every file that needed longer, at the same place each time it was
+/// tried. What ends one is silence. The peer has `UPLOAD_CONNECT_TIMEOUT` to
+/// be reached, `UPLOAD_SILENCE` to take the next bytes, which is what
+/// receiving gives a sender (`CONNECTION_READ_TIMEOUT`), and
+/// `UPLOAD_ANSWER_TIMEOUT` to answer once it has them all: a receiver may
+/// write a large file out, or check its hash, before it does.
+const UPLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const UPLOAD_SILENCE: Duration = Duration::from_secs(60);
+const UPLOAD_ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How long `share` offers its files when not told: long enough to read the
 /// address out to somebody across the room, short enough that a share nobody
@@ -3406,6 +3417,24 @@ impl Transport for PeerTlsTransport {
     }
 }
 
+/// When a request to a peer is given up.
+#[derive(Debug, Clone, Copy)]
+enum Limits {
+    /// Once it has taken this long, whatever it was doing.
+    Whole(Duration),
+    /// Once the peer has been silent for too long: in being reached, in taking
+    /// the next bytes, and in answering when it has them all. Nothing bounds
+    /// how long the whole of it takes.
+    Silence { connect: Duration, silence: Duration, answer: Duration },
+}
+
+/// An upload's.
+const UPLOAD_LIMITS: Limits = Limits::Silence {
+    connect: UPLOAD_CONNECT_TIMEOUT,
+    silence: UPLOAD_SILENCE,
+    answer: UPLOAD_ANSWER_TIMEOUT,
+};
+
 /// The agent a request to a peer goes through. Every request to one is made
 /// with an agent from here, and the subnet scan's with one for http.
 ///
@@ -3422,8 +3451,17 @@ impl Transport for PeerTlsTransport {
 /// `tls`, an https address is refused. No request to a peer is checked
 /// against the web's certificate authorities, which no LocalSend device's
 /// certificate comes from.
-fn peer_agent(timeout: Duration, tls: Option<Arc<rustls::ClientConfig>>) -> ureq::Agent {
-    let config = ureq::Agent::config_builder().timeout_global(Some(timeout)).proxy(None).build();
+fn peer_agent(limits: Limits, tls: Option<Arc<rustls::ClientConfig>>) -> ureq::Agent {
+    let config = ureq::Agent::config_builder().proxy(None);
+    let config = match limits {
+        Limits::Whole(timeout) => config.timeout_global(Some(timeout)),
+        Limits::Silence { connect, silence, answer } => config
+            .timeout_connect(Some(connect))
+            .timeout_per_write(Some(silence))
+            .timeout_recv_response(Some(answer))
+            .timeout_recv_body(Some(silence)),
+    };
+    let config = config.build();
     ureq::Agent::with_parts(
         config,
         TcpConnector::default().chain(PeerTls { tls }),
@@ -3477,12 +3515,12 @@ impl Target {
         Ok(Target { base, pin: Some(pin) })
     }
 
-    /// The agent for a request to it that gives up after `timeout`. The
+    /// The agent for a request to it that is given up within `limits`. The
     /// first one made for an https peer in a run makes this machine's
     /// certificate, which every later one presents.
-    fn agent(&self, timeout: Duration) -> Result<ureq::Agent, String> {
+    fn agent(&self, limits: Limits) -> Result<ureq::Agent, String> {
         let tls = self.pin.map(pinned_tls).transpose()?;
-        Ok(peer_agent(timeout, tls))
+        Ok(peer_agent(limits, tls))
     }
 }
 
@@ -3516,6 +3554,9 @@ fn describe(error: &ureq::Error) -> String {
         if let Some(mismatch) = other.0.downcast_ref::<PinMismatch>() {
             return mismatch.to_string();
         }
+    }
+    if matches!(error, ureq::Error::Timeout(_)) {
+        return "the other device did not answer in time".to_string();
     }
     error.to_string()
 }
@@ -3773,7 +3814,7 @@ fn reply(socket: &UdpSocket, announcer: &Value, info: &DeviceInfo) {
     let Ok(body) = serde_json::to_vec(info) else { return };
     let registered = Target::of(announcer)
         .map_err(|why| why.to_string())
-        .and_then(|target| Ok((target.agent(REGISTER_TIMEOUT)?, target)))
+        .and_then(|target| Ok((target.agent(Limits::Whole(REGISTER_TIMEOUT))?, target)))
         .and_then(|(agent, target)| {
             register_with(&agent, &target.base, &body).map_err(|e| e.to_string())
         });
@@ -3892,7 +3933,7 @@ fn scan_subnet(peers: &Arc<Peers>, info: &DeviceInfo, timeout: Duration) {
     // One agent shared by the workers rather than one per probe: the Python
     // opened a connection per host too, but building a client 254 times over
     // costs more here than the probe does. The body is shared the same way.
-    let agent = peer_agent(timeout, None);
+    let agent = peer_agent(Limits::Whole(timeout), None);
     let Ok(body) = serde_json::to_vec(info) else { return };
     let next = AtomicUsize::new(0);
     // The Python joined each probe with `timeout + 1` and carried on, so the
@@ -4247,8 +4288,8 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
     // certificate of this machine's, and a send that could not make one has
     // not begun.
     let agents = target
-        .agent(PREPARE_TIMEOUT)
-        .and_then(|prepare| Ok((prepare, target.agent(UPLOAD_TIMEOUT)?)))
+        .agent(Limits::Whole(PREPARE_TIMEOUT))
+        .and_then(|prepare| Ok((prepare, target.agent(UPLOAD_LIMITS)?)))
         .and_then(|agents| Ok((agents, sender_info(&target)?)));
     let ((prepare, upload), info) = match agents {
         Ok(ready) => ready,
@@ -4318,79 +4359,120 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
         debug(format_args!("could not record the session: {e}"));
     }
 
-    let mut total_bytes: u64 = 0;
-    for (file_id, _) in tokens.iter() {
-        match files.get(file_id).map(|m| as_int(m.get("size")).max(0) as u64) {
-            Some(size) => total_bytes += size,
-            None => {
-                // The Python raised KeyError here and died with a traceback.
-                return emit::failure(format!(
-                    "the peer returned a token for a file that was not offered: {file_id}"
-                ));
-            }
-        }
-    }
-    let total_bytes = total_bytes.max(1);
-
-    let mut done_bytes: u64 = 0;
-
-    for (file_id, token) in tokens.iter() {
-        let Some(path) = paths.get(file_id) else {
-            return emit::failure(format!("no local file for {file_id}"));
-        };
-        let size = files.get(file_id).map(|m| as_int(m.get("size")).max(0) as u64).unwrap_or(0);
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-
-        // Streamed rather than read into memory: a multi-gigabyte file would
-        // otherwise be loaded whole before a single byte is sent.
-        let source = match File::open(path) {
-            Ok(f) => f,
-            Err(e) => {
-                set_state(json!({
-                    "state": "failed", "peer": alias, "file": name, "error": e.to_string(),
-                }));
-                return emit::failure(format!("upload of {name} failed: {e}"));
-            }
-        };
-        let mut reader = ProgressReader {
-            source,
-            sent: 0,
-            done_bytes,
-            total_bytes,
-            last_report: None,
-            alias: alias.clone(),
-            file: name.clone(),
-            count: tokens.len(),
-        };
-
-        let token = token.as_str().unwrap_or("");
-        let result =
-            upload_file(&upload, &target.base, &session_id, file_id, token, size, &mut reader);
-
-        if let Err(e) = result {
-            let reason = match e {
-                PeerError::Request(ureq::Error::StatusCode(403)) => {
-                    "invalid token or address".to_string()
-                }
-                PeerError::Request(ureq::Error::StatusCode(409)) => {
-                    "the peer started another session".to_string()
-                }
-                PeerError::Request(ureq::Error::StatusCode(422)) => "checksum mismatch".to_string(),
-                PeerError::Request(ureq::Error::StatusCode(other)) => format!("HTTP {other}"),
-                other => other.to_string(),
-            };
-            set_state(json!({
-                "state": "failed", "peer": alias, "file": name, "error": reason,
-            }));
-            return emit::failure(format!("upload of {name} failed: {reason}"));
-        }
-
-        done_bytes += size;
-    }
-
+    let sending = Sending {
+        agent: &upload,
+        base: &target.base,
+        session_id: &session_id,
+        alias: &alias,
+        files: &files,
+        paths: &paths,
+    };
+    let result = sending.upload_all(&tokens);
+    // However it ended, the transfer is over, and there is nothing left for
+    // `cancel` to end.
     let _ = fs::remove_file(cfg().session_file());
+
+    if let Err(failure) = result {
+        set_state(json!({
+            "state": "failed", "peer": alias, "file": failure.file, "error": failure.reason,
+        }));
+        // Told to the peer too, or a receiver waits out its own limit with
+        // the transfer still open, refusing everybody else. Best effort: the
+        // peer may be what failed.
+        if let Ok(agent) = target.agent(Limits::Whole(CANCEL_TIMEOUT)) {
+            let _ = cancel_session(&agent, &target.base, &session_id);
+        }
+        return emit::failure(match failure.file {
+            Some(name) => format!("upload of {name} failed: {}", failure.reason),
+            None => failure.reason,
+        });
+    }
+
     set_state(json!({ "state": "sent", "peer": alias, "total": tokens.len() }));
     emit::success_with(format!("sent {} file(s) to {alias}", tokens.len()))
+}
+
+/// A transfer the peer has accepted, as its files go.
+struct Sending<'a> {
+    agent: &'a ureq::Agent,
+    base: &'a str,
+    session_id: &'a str,
+    alias: &'a str,
+    files: &'a Ordered,
+    paths: &'a HashMap<String, PathBuf>,
+}
+
+/// Why it ended early, and over which file, where it was one's.
+#[derive(Debug)]
+struct SendFailure {
+    file: Option<String>,
+    reason: String,
+}
+
+impl Sending<'_> {
+    /// Every file the peer gave a token for, in its order. An error is
+    /// answered in one place, `cmd_send`: answered where each was met, some
+    /// left the session file behind for a later `cancel` to find, and some
+    /// left the island waiting.
+    fn upload_all(&self, tokens: &Ordered) -> Result<(), SendFailure> {
+        let mut going: Vec<(&str, &str, &Path, u64)> = Vec::new();
+        for (file_id, token) in tokens.iter() {
+            let offered = self.files.get(file_id).zip(self.paths.get(file_id));
+            let Some((meta, path)) = offered else {
+                // The Python raised KeyError here and died with a traceback.
+                return Err(SendFailure {
+                    file: None,
+                    reason: format!(
+                        "the peer returned a token for a file that was not offered: {file_id}"
+                    ),
+                });
+            };
+            let size = as_int(meta.get("size")).max(0) as u64;
+            going.push((file_id, token.as_str().unwrap_or(""), path, size));
+        }
+        let total_bytes = going.iter().map(|(.., size)| size).sum::<u64>().max(1);
+
+        let mut done_bytes: u64 = 0;
+        for (file_id, token, path, size) in going {
+            let name =
+                path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let failed = |reason: String| SendFailure { file: Some(name.clone()), reason };
+
+            // Streamed rather than read into memory: a multi-gigabyte file
+            // would otherwise be loaded whole before a single byte is sent.
+            let source = File::open(path).map_err(|e| failed(e.to_string()))?;
+            let mut reader = ProgressReader {
+                source,
+                sent: 0,
+                done_bytes,
+                total_bytes,
+                last_report: None,
+                alias: self.alias.to_string(),
+                file: name.clone(),
+                count: tokens.len(),
+            };
+            upload_file(self.agent, self.base, self.session_id, file_id, token, size, &mut reader)
+                .map_err(|e| {
+                    failed(match e {
+                        PeerError::Request(ureq::Error::StatusCode(403)) => {
+                            "invalid token or address".to_string()
+                        }
+                        PeerError::Request(ureq::Error::StatusCode(409)) => {
+                            "the peer started another session".to_string()
+                        }
+                        PeerError::Request(ureq::Error::StatusCode(422)) => {
+                            "checksum mismatch".to_string()
+                        }
+                        PeerError::Request(ureq::Error::StatusCode(other)) => {
+                            format!("HTTP {other}")
+                        }
+                        other => other.to_string(),
+                    })
+                })?;
+            done_bytes += size;
+        }
+        Ok(())
+    }
 }
 
 /// A file being uploaded, reporting progress as it is read.
@@ -4434,7 +4516,12 @@ impl Read for ProgressReader {
     }
 }
 
-/// Spec 4.3, from whichever side is running.
+/// Spec 4.3, for an upload this machine is sending, which is the one transfer
+/// that leaves a session to cancel by.
+///
+/// With none, nothing is written. It used to say cancelled whatever was going
+/// on, over a send the other person had yet to answer, which then went when
+/// they did, and over a transfer arriving, which went on.
 fn cmd_cancel() -> ExitCode {
     if let Some(refused) = refused_run_dir() {
         return refused;
@@ -4443,18 +4530,23 @@ fn cmd_cancel() -> ExitCode {
     let id = session.get("id").and_then(Value::as_str).unwrap_or("");
     let peer = session.get("peer");
 
-    if !id.is_empty() && peer.map(|p| truthy(Some(p))).unwrap_or(false) {
-        // Best effort: the peer may already have gone, and the local state
-        // still has to be cleared. A peer that cannot be reached as it is
-        // recorded -- no address, or https with no fingerprint to hold it to
-        // -- is not told at all.
-        if let Some(Ok(target)) = peer.map(Target::of) {
-            if let Ok(agent) = target.agent(CANCEL_TIMEOUT) {
-                let _ = cancel_session(&agent, &target.base, id);
-            }
-        }
-        let _ = fs::remove_file(cfg().session_file());
+    if id.is_empty() || !truthy(peer) {
+        return emit::success_with(
+            "there is no upload under way to cancel. A send still waiting for an answer is \
+             stopped with Ctrl+C in its own terminal",
+        );
     }
+
+    // Best effort: the peer may already have gone, and the local state still
+    // has to be cleared. A peer that cannot be reached as it is recorded -- no
+    // address, or https with no fingerprint to hold it to -- is not told at
+    // all.
+    if let Some(Ok(target)) = peer.map(Target::of) {
+        if let Ok(agent) = target.agent(Limits::Whole(CANCEL_TIMEOUT)) {
+            let _ = cancel_session(&agent, &target.base, id);
+        }
+    }
+    let _ = fs::remove_file(cfg().session_file());
 
     set_state(json!({ "state": "cancelled" }));
     emit::success_with("cancelled")
@@ -5841,6 +5933,84 @@ mod tests {
         let touched = Instant::now();
         assert!(*lock(&session.last_seen) > start, "touch did not move the deadline");
         assert!(!session.abandoned(touched + SESSION_IDLE_TIMEOUT - Duration::from_secs(1)));
+    }
+
+    // ── an upload's limits ───────────────────────────────────────────────────
+
+    /// A receiver that reads an upload `chunk` bytes at a time with `pause`
+    /// between, and answers 200 once it has `length` of them. With no pause
+    /// it reads the head and then nothing.
+    fn slow_receiver(length: usize, chunk: usize, pause: Option<Duration>) -> u16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        let port = listener.local_addr().expect("its address").port();
+        thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut buffer = vec![0u8; chunk];
+            let Some(pause) = pause else {
+                let _ = stream.read(&mut buffer[..1024]);
+                thread::sleep(Duration::from_secs(20));
+                return;
+            };
+            let mut read = 0;
+            while read < length {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => read += n,
+                }
+                thread::sleep(pause);
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        });
+        port
+    }
+
+    const SHORT: Limits = Limits::Silence {
+        connect: Duration::from_secs(5),
+        silence: Duration::from_millis(500),
+        answer: Duration::from_secs(5),
+    };
+
+    #[test]
+    fn an_upload_is_ended_by_silence_and_not_by_its_length() {
+        const LENGTH: usize = 24 * 1024 * 1024;
+        let send = |port: u16| {
+            let started = Instant::now();
+            let base = format!("http://127.0.0.1:{port}{API}");
+            let mut source = io::repeat(7).take(LENGTH as u64);
+            let agent = peer_agent(SHORT, None);
+            let result = upload_file(&agent, &base, "s", "f", "t", LENGTH as u64, &mut source);
+            (result, started.elapsed())
+        };
+
+        // Slower, whole, than the longest silence allowed, and never silent
+        // for that long.
+        let (result, took) =
+            send(slow_receiver(LENGTH, 512 * 1024, Some(Duration::from_millis(25))));
+        assert!(result.is_ok(), "a slow upload was given up after {took:?}: {result:?}");
+        assert!(took > Duration::from_millis(600), "too quick to have shown anything: {took:?}");
+
+        let (result, took) = send(slow_receiver(LENGTH, 64 * 1024, None));
+        let error = result.expect_err("a peer that stops taking bytes");
+        assert_eq!(error.to_string(), "the other device did not answer in time");
+        assert!(took < Duration::from_secs(5), "after {took:?}");
+
+        let real = peer_agent(UPLOAD_LIMITS, None);
+        let limits = real.config().timeouts();
+        assert_eq!((limits.global, limits.per_call, limits.send_body), (None, None, None));
+    }
+
+    #[test]
+    fn an_upload_to_a_silent_https_peer_ends_too() {
+        let peer = tls_peer();
+        let target = Target::of(&peer.listed(&peer.fingerprint)).expect("a peer");
+        let agent = target.agent(SHORT).expect("an agent");
+        let length = 24 * 1024 * 1024;
+        let started = Instant::now();
+        let mut source = io::repeat(7).take(length);
+        let error = upload_file(&agent, &target.base, STALLS, "f", "t", length, &mut source)
+            .expect_err("a peer that stops reading");
+        assert_eq!(error.to_string(), "the other device did not answer in time");
+        assert!(started.elapsed() < Duration::from_secs(5), "after {:?}", started.elapsed());
     }
 
     // ── the PIN gate ─────────────────────────────────────────────────────────
@@ -7331,6 +7501,9 @@ mod tests {
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()))
     }
 
+    /// The session whose upload the stand-in stops reading at the head.
+    const STALLS: &str = "stalls";
+
     fn tls_peer() -> TlsPeer {
         let key = rcgen::KeyPair::generate().expect("a key");
         let cert = rcgen::CertificateParams::default().self_signed(&key).expect("a certificate");
@@ -7414,6 +7587,10 @@ mod tests {
             .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
             .and_then(|(_, value)| value.trim().parse::<usize>().ok())
             .unwrap_or(0);
+        if target.contains(&format!("sessionId={STALLS}")) {
+            thread::sleep(Duration::from_secs(20));
+            return;
+        }
         while bytes.len() < head + 4 + length {
             if !more(tls, &mut bytes, seen) {
                 return;
@@ -7475,7 +7652,7 @@ mod tests {
     /// The peer as `send` and `cancel` reach it, listed with `fingerprint`.
     fn reaching(peer: &TlsPeer, fingerprint: &str) -> (Target, ureq::Agent) {
         let target = Target::of(&peer.listed(fingerprint)).expect("a peer that can be reached");
-        let agent = target.agent(Duration::from_secs(10)).expect("an agent for it");
+        let agent = target.agent(Limits::Whole(Duration::from_secs(10))).expect("an agent for it");
         (target, agent)
     }
 
@@ -7585,7 +7762,7 @@ mod tests {
     #[test]
     fn an_agent_made_for_plain_http_never_reaches_an_https_address() {
         let peer = tls_peer();
-        let error = peer_agent(Duration::from_secs(10), None)
+        let error = peer_agent(Limits::Whole(Duration::from_secs(10)), None)
             .post(format!("https://127.0.0.1:{}{API}/register", peer.port))
             .send(&b"{}"[..])
             .expect_err("refused");
