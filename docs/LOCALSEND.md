@@ -41,10 +41,10 @@ getrandom(2), and none is made where it fails.
 
 | Verb | Serves | Prints | Exit |
 |---|---|---|---|
-| `daemon [--interval S] [--stale S] [--no-scan]` | JayOS's island, which starts it bare while LocalSend is on | nothing while it runs | runs until stopped; 1 where it cannot join the discovery group |
+| `daemon [--interval S] [--stale S] [--no-scan]` | JayOS's island, which starts it bare while LocalSend is on | nothing while it runs | runs until stopped; 1 where it cannot listen on the discovery port. With no network it waits for one |
 | `discover [-t S \| --timeout S] [--no-scan]` | `localsend-send.sh`, which picks a device from it | a list of peers | 0, or 1 where it cannot join the group |
 | `send <peer> <file>... [--pin N \| --pin-file PATH] [--checksum]` | `localsend-send.sh`, with a fingerprint | the envelope | 0 sent, 1 not |
-| `cancel` | a person | the envelope | 0 |
+| `cancel` | a person | the envelope | 0, with or without an upload to cancel |
 | `status` | the LocalSend page | `{state, peers, port, share}` | 0 |
 | `share <file>... [--pin N \| --pin-file PATH] [--minutes M] [--checksum]` | a person | what is offered | 0, or 1 |
 | `unshare` | a person | the envelope | 0, or 1 where share.json cannot be removed |
@@ -72,6 +72,17 @@ one JSON document: the page and the scripts parse it whole. **Run**: every
 verb's stdout, in `test-cli.sh` and `test-loopback.sh`.
 
 ## The daemon
+
+**Starting before the network.** The shell starts the daemon at the login,
+which may be before Wi-Fi has an address, and the kernel has then no interface
+to join the discovery group on. The daemon says so once on stderr and tries
+again every three seconds, its HTTP server answering meanwhile; it used to
+end there, and nothing started it again until the next login. A port it
+cannot bind is not mended by waiting, and is still exit 1, as no network is
+for `discover`. The legacy scan below waits for an address too, so its one
+turn is not spent on nothing. **Run**: `test-loopback.sh`, a daemon in a
+network namespace whose loopback is down, which is then brought up, and a
+`discover` that finds it.
 
 **Discovery.** It announces this device to the multicast group 224.0.0.167,
 port 53317, as it starts and every `--interval` seconds after (5 by default),
@@ -170,26 +181,46 @@ compared in constant time whatever the other answers, and a
 `Content-Length`, and no more bytes than the file was offered as, and is
 taken once: an upload of a file already under way or arrived is answered
 403, as LocalSend's own server answers it, and one that fails gives its file
-back. It is written under the download directory with its folders kept,
-every component reduced to a safe name and twelve deep at most, beside a
-file of the same name as `name (1).ext` rather than over it, and refused if
-the path resolves outside the directory. A body short of its size, or one
-whose SHA-256 is not the one offered, is deleted and the transfer `failed`;
-the last file makes it `received`. A `cancel` (4.3) ends the session only
-for the address it was granted to, its id compared the same way. A session
-its sender has left alone for five minutes gives its place up. **Run**:
-`test-loopback.sh`, a send refused for its PIN with nothing written,
-accepted with two files and a checksum, a file three chunks long arriving
-byte for byte, the next free name, a decline, and the decision file taken;
-and, with curl as the sender, a prompt's bytes over a size of i64's largest
-beside one of its negative plus twelve, a file uploaded twice, the second
-refused with no copy kept, and a file id named twice, refused 400 with
+back. It goes under the download directory with its folders kept, every
+component reduced to a safe name and twelve deep at most, beside a file of the
+same name as `name (1).ext` rather than over it, and refused if the path
+resolves outside the directory. While it arrives it is
+`.jayos-localsend-<uuid>.part` in the download directory itself, or in its own
+folder where that is mounted there on its own, and takes its name once every
+byte is on the disk, by a rename that never goes over a file (`renameat2` with
+RENAME_NOREPLACE, or, on a filesystem without it, over an empty file made to
+hold the name). So a file under its own name is a whole one, however the
+daemon ended. A body short of its size, or one whose SHA-256 is not the one
+offered, is deleted and the transfer `failed`, and the next daemon to start
+deletes any `.part` of its own naming left in the download directory that
+nothing holds a lock on. The last file makes the transfer `received`, which
+names the file where there was one. A `cancel` (4.3) ends the session only for
+the address it was granted to, its id compared the same way. A session its
+sender has left alone for five minutes gives its place up. To the same address
+asking again it gives it up once its last upload has failed, or once nothing
+of it has arrived for five seconds, and only when the person has accepted: a
+phone that lost its Wi-Fi in the middle of a file was told for five minutes
+that another transfer was running, which was its own. Between two files of a
+transfer that is going well it is not given up, since the next one's progress
+would write over the question. Anybody else still gets 409. A `cancel` after a
+failure ends the session and leaves the state saying `failed`, with its
+reason. **Run**: `test-loopback.sh`, a send refused for its PIN with nothing
+written, accepted with two files and a checksum, a file three chunks long
+arriving byte for byte, the next free name, a decline, and the decision file
+taken; and, with curl as the sender, a prompt's bytes over a size of i64's
+largest beside one of its negative plus twelve, a file uploaded twice, the
+second refused with no copy kept, and a file id named twice, refused 400 with
 nothing asked; and the unit tests of the names, the depth, the reservation
 racing in eight threads, the cancel's address, an upload's address, session
 and token, the idle session, the PIN's lockout, the bytes offered, a file
-taken once and a file id named twice, refused as a body and over a socket.
-**Read**: a session abandoned mid-file, and a body cut short, which no suite
-sends.
+taken once and a file id named twice, refused as a body and over a socket;
+when a sender may start again; the two renames, over the names taken, eight
+threads at once and a link; a file arriving, failing and settling; and
+what a starting daemon removes and leaves. And, with curl sending slowly: a
+file hidden while it arrives, its sender killed and nothing left, that sender
+accepted again at once while another address is refused, a cancel after a
+failure, and a daemon stopped mid-file and started again. **Read**: a power
+cut, and a filesystem without RENAME_NOREPLACE, whose way is run by itself.
 
 **What it will hold.** Sixty-four connections at once, each read for at most
 sixty seconds idle and written for thirty; sixteen answers to announcements
@@ -246,15 +277,24 @@ anywhere. It offers each file by its name, size, a type from its extension
 and, with `--checksum`, its SHA-256; asks with `prepare-upload` and the PIN
 `--pin` or `--pin-file` gives, waiting seventy seconds for the person on the
 other side; and uploads each file the peer accepted, in the peer's order,
-streamed, with fifteen minutes for each. Each answer the protocol defines is
-said as itself: a PIN wanted or wrong, a decline, a peer busy, too many
-tries. It writes state.json as it goes -- `pending` with `direction` `send`,
-`sending` with a percentage, `sent` or `failed` -- and the session to
+streamed. Nothing bounds how long a file takes: each had fifteen minutes, and
+one that needed longer failed at the same place every time. What ends an
+upload is silence: ten seconds to be reached, sixty to take the next bytes,
+which is what receiving gives a sender, and five minutes to answer once it has
+them all, since a receiver may be checking a hash. Each answer the protocol
+defines is said as itself: a PIN wanted or wrong, a decline, a peer busy, too
+many tries. It writes state.json as it goes -- `pending` with `direction`
+`send`, `sending` with a percentage, `sent` or `failed` -- and the session to
 `session`, which `cancel` reads to tell the peer and which `send` removes
-once every file has gone. **Run**:
+however the transfer ends. One that fails once the peer
+has accepted is `failed`, and the peer is sent a `cancel`, so that it does not
+hold its place for a transfer that is over. **Run**:
 `test-loopback.sh`, between two daemons both ways, and `test-cli.sh`, a peer
-never discovered, one named by a host name, a file that is not there and a
-peer that does not answer.
+never discovered, one named by a host name, a file that is not there, a peer
+that does not answer, one that answers every upload with an error and one that
+grants a file it was not offered; and the unit tests of an upload slower in
+all than the silence allowed, which arrives, and of a peer that stops reading,
+over `http` and `https`, which ends it.
 
 **The PIN on the command line.** `--pin N` puts the PIN in argv, which every
 account on the machine can read while the command runs, through
@@ -280,9 +320,12 @@ share whose PIN comes from a file, kept in share.json, a file at 0644 and
 one at 0640 refused, a link, another account's and a missing one; and
 `test-loopback.sh`, a send to beta with its PIN read from a file.
 
-`cancel` tells the peer in `session` the transfer is over, where there is one,
-and gives up waiting after five seconds; it says `cancelled` either way.
-**Run**: `test-cli.sh`, with no session and with a peer that does not answer.
+`cancel` tells the peer in `session` the transfer is over, gives up waiting
+after five seconds, and says `cancelled`, as the send it ended does. With no
+session there is no upload it can end, so it says that, and that a send still
+waiting for an answer is stopped with Ctrl+C in its own terminal, and writes
+nothing: a transfer arriving goes on, and is not its to end. **Run**:
+`test-cli.sh`, with no session and with a peer that does not answer.
 
 **A peer that announces `https`** -- a LocalSend app with its encryption on,
 which is its default -- is reached through TLS that holds it to the
@@ -470,7 +513,7 @@ its own order. Each state writes some of `contract/state-keys.txt`'s keys:
 |---|---|
 | `pending` | `peer`, `file`, `count`, `bytes` as the daemon asks; `peer`, `direction`, `file`, `count` as `send` waits |
 | `receiving`, `sending` | `peer`, `direction`, `file`, `count`, `percent` |
-| `received` | `peer`, `total`, `dir` |
+| `received` | `peer`, `total`, `dir`, and `file` where the session held one file: the name it really has, as a path within `dir` |
 | `sent` | `peer`, `total` |
 | `declined` | `peer` |
 | `cancelled` | `peer`, from a peer's cancel; none, from `cancel` |
@@ -521,11 +564,11 @@ defaults and the Android claim, from the protocol's section 1.
 
 ## What has run, and what has only been read
 
-Run, in a container that is not Arch: `cargo test`, 93 cases in the program
-and 34 in `src/support/`, among them three end to end over a socket on
-loopback and eight with a rustls server on loopback standing in for an https
-peer; `tests/shell/test-cli.sh`, 118 cases over the built program;
-`tests/shell/test-loopback.sh`, 78 cases, with the daemons in a user, network,
+Run, in a container that is not Arch: `cargo test`, 98 cases in the program and
+38 in `src/support/`, among them three end to end over a socket on loopback
+and eight with a rustls server on loopback standing in for an https peer;
+`tests/shell/test-cli.sh`, 123 cases over the built program;
+`tests/shell/test-loopback.sh`, 92 cases, with the daemons in a user, network,
 UTS and PID namespace of their own, laid out for multicast without `ip`;
 `tests/shell/test-packaging.sh` and `tests/shell/test-release.sh`, which
 `docs/RELEASES.md` describes; `packaging/steps.sh build` and `check`, both

@@ -8,7 +8,7 @@
 //!     jayos-localsend daemon              discovery + HTTP server (the normal mode)
 //!     jayos-localsend discover [-t N]     one-shot peer scan, as JSON
 //!     jayos-localsend send <peer> <file>... [--pin N | --pin-file PATH] [--checksum]
-//!     jayos-localsend cancel              abort the session in progress
+//!     jayos-localsend cancel              end the upload under way
 //!     jayos-localsend status              current state, as JSON
 //!     jayos-localsend share [--pin N | --pin-file PATH] [--minutes M] [--checksum] <file>...
 //!                                         offer files to a browser (spec 5)
@@ -85,11 +85,13 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -179,10 +181,25 @@ const SCAN_TIMEOUT: Duration = Duration::from_millis(400);
 const SCAN_WORKERS: usize = 64;
 
 /// The sender's own deadlines. prepare-upload has to outlast the receiver's
-/// decision prompt; an upload is a whole file over a link of unknown speed.
+/// decision prompt.
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(70);
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(900);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// An upload's deadlines, none of them on its length: it is a whole file over
+/// a link of unknown speed, and the fifteen minutes one request was given
+/// ended every file that needed longer, at the same place each time it was
+/// tried. What ends one is silence. The peer has `UPLOAD_CONNECT_TIMEOUT` to
+/// be reached, `UPLOAD_SILENCE` to take the next bytes, which is what
+/// receiving gives a sender (`CONNECTION_READ_TIMEOUT`), and
+/// `UPLOAD_ANSWER_TIMEOUT` to answer once it has them all: a receiver may
+/// write a large file out, or check its hash, before it does.
+const UPLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const UPLOAD_SILENCE: Duration = Duration::from_secs(60);
+const UPLOAD_ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long the daemon waits before it tries the discovery group again, where
+/// there was no network to join it on.
+const GROUP_RETRY: Duration = Duration::from_secs(3);
 
 /// How long `share` offers its files when not told: long enough to read the
 /// address out to somebody across the room, short enough that a share nobody
@@ -517,11 +534,13 @@ fn now_secs() -> i64 {
     support::now_unix()
 }
 
+/// A key given as null is one this state has nothing for, and is left out.
 fn set_state(fields: Value) {
     let mut map = match fields {
         Value::Object(m) => m,
         _ => Map::new(),
     };
+    map.retain(|_, value| !value.is_null());
     map.insert("updated".into(), json!(now_secs()));
     // Swallowed rather than propagated: in the Python a failed state write
     // landed inside the upload's `except OSError` and failed the transfer. A
@@ -1202,29 +1221,30 @@ fn safe_relative(name: &str) -> String {
     parts.join("/")
 }
 
-/// Take a free name next to `path`, and TAKE it: the file is created as the
-/// name is chosen, and the open handle comes back with it.
+/// The first free name at or next to `path`, as `take` finds it: `path`, then
+/// `name (1).ext` and on. `take` has to claim a name as it asks for it, and
+/// answer `AlreadyExists` for one that is taken.
 ///
-/// This used to be `unique_path`, which only LOOKED -- `exists()`, then the
-/// caller's `File::create` some syscalls later. A session carries several
-/// files and LocalSend uploads each on its own connection, so the handlers run
-/// at the same time in different threads: two files named `photo.jpg` both saw
-/// the name free, both were handed it, and the second `File::create`
-/// truncated the first one's half-written bytes. Both then reported success
-/// and one photo was gone. Nothing in the transfer looked wrong; the file was
-/// simply not there.
-///
-/// `create_new` is O_EXCL, so the kernel settles it: the loser gets
-/// `AlreadyExists` and moves on to the next number. That also holds against a
-/// second daemon, or anything else writing into the download directory.
-fn reserve_path(path: &Path) -> io::Result<(PathBuf, File)> {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
+/// Claimed, not looked at. This used to be `exists()`, then a create some
+/// syscalls later. A session carries several files and LocalSend uploads each
+/// on its own connection, so the handlers run at the same time in different
+/// threads: two files named `photo.jpg` both saw the name free, both were
+/// handed it, and the second overwrote the first. Both then reported success
+/// and one photo was gone. With a call the kernel settles, the loser moves on
+/// to the next number. That also holds against a second daemon, or anything
+/// else writing into the download directory.
+fn take_free_name(
+    path: &Path,
+    mut take: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    let mut taken = |candidate: PathBuf| match take(&candidate) {
+        Ok(()) => Ok(Some(candidate)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+        Err(e) => Err(e),
+    };
 
-    match opts.open(path) {
-        Ok(file) => return Ok((path.to_path_buf(), file)),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
+    if let Some(found) = taken(path.to_path_buf())? {
+        return Ok(found);
     }
 
     // Python's Path.stem/suffix: ".bashrc" is all stem and no suffix, and
@@ -1236,18 +1256,156 @@ fn reserve_path(path: &Path) -> io::Result<(PathBuf, File)> {
     };
 
     for n in 1..1000 {
-        let candidate = path.with_file_name(format!("{stem} ({n}){suffix}"));
-        match opts.open(&candidate) {
-            Ok(file) => return Ok((candidate, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+        if let Some(found) = taken(path.with_file_name(format!("{stem} ({n}){suffix}")))? {
+            return Ok(found);
         }
     }
 
-    let candidate =
-        path.with_file_name(format!("{stem}-{}{suffix}", &uuid4()?.replace('-', "")[..8]));
-    let file = opts.open(&candidate)?;
-    Ok((candidate, file))
+    let last = path.with_file_name(format!("{stem}-{}{suffix}", &uuid4()?.replace('-', "")[..8]));
+    taken(last)?.ok_or_else(|| io::ErrorKind::AlreadyExists.into())
+}
+
+/// Give `from` the name `to`, or `AlreadyExists` where something has it:
+/// never over a file.
+///
+/// RENAME_NOREPLACE is one call the kernel settles. A filesystem without it
+/// says so, and there the name is taken with an empty file first, which the
+/// rename then goes over.
+fn rename_to_new(from: &Path, to: &Path) -> io::Result<()> {
+    let text = |path: &Path| CString::new(path.as_os_str().as_bytes());
+    let (old, new) = (text(from)?, text(to)?);
+    // SAFETY: both are NUL-terminated strings that outlive the call.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            old.as_ptr(),
+            libc::AT_FDCWD,
+            new.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => rename_over_reserved(from, to),
+        _ => Err(error),
+    }
+}
+
+/// `rename_to_new` where the filesystem has no RENAME_NOREPLACE.
+fn rename_over_reserved(from: &Path, to: &Path) -> io::Result<()> {
+    fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    fs::rename(from, to).inspect_err(|_| {
+        let _ = fs::remove_file(to);
+    })
+}
+
+/// The filesystem a directory is on, and the mount it is reached through: what
+/// a rename stays inside. A folder bound from the same filesystem differs in
+/// the mount alone, and each of its files was refused once the last byte of it
+/// had arrived. A kernel older than 5.8 says no mount, and gives 0 for both.
+fn mounted_at(dir: &Path) -> io::Result<(u32, u32, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = CString::new(dir.as_os_str().as_bytes())?;
+    let mut said = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: the path is a NUL-terminated string that outlives the call, and
+    // the buffer is the size of the structure it is filled as.
+    let result = unsafe {
+        libc::statx(libc::AT_FDCWD, path.as_ptr(), 0, libc::STATX_MNT_ID, said.as_mut_ptr())
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call filled it, and zeroes are valid for every field it left.
+    let said = unsafe { said.assume_init() };
+    Ok((said.stx_dev_major, said.stx_dev_minor, said.stx_mnt_id))
+}
+
+/// What a file that is still arriving is called: hidden, and `.part`, either
+/// side of a uuid. A name only this program makes, so the ones a daemon left
+/// behind can be told from anybody else's (`remove_leftovers`).
+const PART_PREFIX: &str = ".jayos-localsend-";
+const PART_SUFFIX: &str = ".part";
+
+fn is_part_name(name: &str) -> bool {
+    let id = name.strip_prefix(PART_PREFIX).and_then(|rest| rest.strip_suffix(PART_SUFFIX));
+    id.is_some_and(|id| id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+}
+
+/// A file being received, under a name that says it is not whole. Gone when
+/// this is dropped, unless it was given its own name first.
+///
+/// It used to be written under its own name from the first byte, and a
+/// daemon that ended before the last one -- the shell restarting, LocalSend
+/// switched off, the power going -- left half a video called holiday.mp4 with
+/// nothing to say so.
+#[derive(Debug)]
+struct Partial {
+    path: PathBuf,
+    file: File,
+}
+
+impl Partial {
+    /// A new one for a file that will go into `parent`, which is `root`, the
+    /// download directory, or under it.
+    ///
+    /// In `root` itself wherever a rename can reach `parent` from there, so
+    /// that what a daemon leaves is in one directory and can be found without
+    /// walking everything under it. A folder mounted there on its own is the
+    /// exception, and holds its own.
+    fn new(root: &Path, parent: &Path) -> io::Result<Partial> {
+        let dir = if mounted_at(root)? == mounted_at(parent)? { root } else { parent };
+        let path = dir.join(format!("{PART_PREFIX}{}{PART_SUFFIX}", uuid4()?));
+        let file = fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        // Held while it is arriving, so that another daemon starting over the
+        // same directory leaves it alone. A filesystem with no locks is one
+        // where that cannot be told, and the file still arrives.
+        let _ = file.try_lock();
+        Ok(Partial { path, file })
+    }
+
+    /// Whole: its bytes on the disk, and then the first free name at or next
+    /// to `wanted`, which comes back.
+    ///
+    /// The bytes first, or a power cut soon after could leave the name over a
+    /// file that is short or empty.
+    fn settle(self, wanted: &Path) -> io::Result<PathBuf> {
+        self.file.sync_data()?;
+        take_free_name(wanted, |candidate| rename_to_new(&self.path, candidate))
+    }
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        // Nothing is there once it has been settled.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Remove the files an earlier daemon ended in the middle of receiving, from
+/// the download directory: a regular file, by this program's own naming, that
+/// nothing is still writing.
+fn remove_leftovers(root: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let ours = entry.file_name().to_str().is_some_and(is_part_name)
+            && entry.file_type().is_ok_and(|kind| kind.is_file());
+        if !ours {
+            continue;
+        }
+        let path = entry.path();
+        let held = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .map(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)));
+        if matches!(held, Ok(false)) {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 /// Resolve a path that does not exist yet.
@@ -1658,6 +1816,8 @@ struct Session {
     total_bytes: i64,
     progress: Mutex<Progress>,
     cancelled: AtomicBool,
+    /// Whether the last upload of it failed, and nothing has been tried since.
+    failed: AtomicBool,
     /// When this session last did anything.
     ///
     /// A session was only ever cleared by its last upload finishing or by an
@@ -1698,6 +1858,7 @@ impl Session {
             total_bytes,
             progress: Mutex::new(Progress::default()),
             cancelled: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             last_seen: Mutex::new(Instant::now()),
         })
     }
@@ -1713,6 +1874,46 @@ impl Session {
     /// Whether the sender has gone quiet for long enough to give the slot up.
     fn abandoned(&self, now: Instant) -> bool {
         now.saturating_duration_since(*lock(&self.last_seen)) > SESSION_IDLE_TIMEOUT
+    }
+
+    /// Whether a new request from `client_ip` may take this session's place:
+    /// it is the sender this one was granted to, and this one has stopped. Its
+    /// last upload failed, or nothing of it has arrived for `SESSION_GAP`.
+    ///
+    /// A phone that lost its Wi-Fi in the middle of a file knows its transfer
+    /// is over, and starts another when it is back. Only silence used to end
+    /// the session here, so the new one was refused as blocked for five
+    /// minutes, by a transfer that was the sender's own. The session cannot
+    /// simply end at a failure, since a sender may upload that file again
+    /// within it. Anybody else still waits.
+    ///
+    /// Nothing arriving is not enough by itself. That is also the moment
+    /// between two files of a transfer that is going well, whose next progress
+    /// would write over the question put to the person, and the moment between
+    /// the last file and `received` being written, which would too.
+    fn replaceable_by(&self, client_ip: &str, now: Instant) -> bool {
+        if self.client_ip != client_ip {
+            return false;
+        }
+        let progress = lock(&self.progress);
+        if !progress.uploading.is_empty() || progress.completed.len() >= self.files.len() {
+            return false;
+        }
+        self.failed.load(Ordering::SeqCst)
+            || now.saturating_duration_since(*lock(&self.last_seen)) > SESSION_GAP
+    }
+
+    /// An upload of it failed: said to the island, and remembered, so that the
+    /// sender's cancel afterwards does not write over the reason.
+    ///
+    /// Not of a session already cancelled, whose end has been said, and whose
+    /// place another may have taken.
+    fn upload_failed(&self, file: &str, error: &str) {
+        if self.cancelled() {
+            return;
+        }
+        self.failed.store(true, Ordering::SeqCst);
+        set_state(json!({ "state": "failed", "peer": self.peer, "file": file, "error": error }));
     }
 
     fn percent(&self, done: i64) -> i64 {
@@ -1740,6 +1941,7 @@ impl Session {
         if progress.completed.contains(file_id) || !progress.uploading.insert(file_id.to_string()) {
             return None;
         }
+        self.failed.store(false, Ordering::SeqCst);
         Some(UploadClaim { session: self, file_id })
     }
 }
@@ -1759,6 +1961,9 @@ impl UploadClaim<'_> {
     /// The file arrived whole: its bytes counted, and the file never taken
     /// again. Whether every file of the session has now arrived.
     fn arrived(self, bytes: u64) -> bool {
+        // Writing a large file out may have taken longer than `SESSION_GAP`,
+        // and the sender has had no answer to send the next one on.
+        self.session.touch();
         let mut progress = lock(&self.session.progress);
         progress.done_bytes += bytes as i64;
         progress.completed.insert(self.file_id.to_string());
@@ -1795,6 +2000,11 @@ fn offered_bytes(files: &Ordered) -> i64 {
 /// and short enough that a phone walking out of range does not take receiving
 /// down until the next login.
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long nothing of a session has to have arrived before a new request from
+/// its own sender may take its place, where no upload of it has failed. Longer
+/// than the gap between one file and the next, in which it is going well.
+const SESSION_GAP: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 struct Server {
@@ -2161,7 +2371,7 @@ fn handle_prepare_upload(
         return respond(writer, 204, None, Outcome::Keep);
     }
 
-    if server.active().is_some() {
+    if server.active().is_some_and(|session| !session.replaceable_by(client_ip, Instant::now())) {
         return respond(writer, 409, Some(&message("Blocked by another session")), Outcome::Keep);
     }
 
@@ -2239,8 +2449,13 @@ fn handle_prepare_upload(
         let mut current = lock(&server.session);
         // Abandoned as well as cancelled: the same window `active` uses, so a
         // slot this check would refuse is one the check above would have
-        // refused too.
-        if current.as_ref().map(|s| !s.cancelled() && !s.abandoned(now)).unwrap_or(false) {
+        // refused too. The sender's own earlier session gives way only here,
+        // once the person has accepted, so a request they decline costs it
+        // nothing.
+        let blocked = current.as_ref().is_some_and(|s| {
+            !s.cancelled() && !s.abandoned(now) && !s.replaceable_by(client_ip, now)
+        });
+        if blocked {
             drop(current);
             return respond(
                 writer,
@@ -2249,7 +2464,9 @@ fn handle_prepare_upload(
                 Outcome::Keep,
             );
         }
-        *current = Some(Arc::clone(&session));
+        if let Some(earlier) = current.replace(Arc::clone(&session)) {
+            earlier.cancelled.store(true, Ordering::SeqCst);
+        }
     }
 
     set_state(json!({
@@ -2352,7 +2569,7 @@ fn handle_upload(
         Some(n) if !n.is_empty() => safe_relative(n),
         _ => safe_relative(&file_id),
     };
-    // The name as offered. reserve_path may add " (1)" to it below, but only
+    // The name as offered. settle may add " (1)" to it below, but only
     // to the last component and only within this same parent, so the check
     // that follows is the same check either way.
     let wanted = cfg().download_dir.join(&name);
@@ -2382,18 +2599,15 @@ fn handle_upload(
     }
 
     // Parent directories for the nested case.
-    if let Some(parent) = wanted.parent() {
-        if let Err(e) = fs::create_dir_all(parent) {
-            set_state(json!({
-                "state": "failed", "peer": session.peer, "file": name, "error": e.to_string(),
-            }));
-            return respond(
-                writer,
-                500,
-                Some(&message("Unknown error by receiver")),
-                close_if_body(req),
-            );
-        }
+    let parent = wanted.parent().unwrap_or(&cfg().download_dir);
+    if let Err(e) = fs::create_dir_all(parent) {
+        session.upload_failed(&name, &e.to_string());
+        return respond(
+            writer,
+            500,
+            Some(&message("Unknown error by receiver")),
+            close_if_body(req),
+        );
     }
 
     let expected = meta.get("sha256").and_then(Value::as_str).map(str::to_string);
@@ -2414,24 +2628,16 @@ fn handle_upload(
     // shown and answered. Spec 4.1 makes `size` mandatory, so a body with
     // nothing offered behind it is refused too rather than left uncapped.
     if length > declared {
-        set_state(json!({
-            "state": "failed",
-            "peer": session.peer,
-            "file": name,
-            "error": format!("offered {declared} bytes and sent {length}"),
-        }));
+        session.upload_failed(&name, &format!("offered {declared} bytes and sent {length}"));
         return respond(writer, 400, Some(&message("Invalid body")), Outcome::Close);
     }
 
-    // The name is claimed here, not merely looked at -- see reserve_path. It
-    // has to come after create_dir_all: O_EXCL on a path whose parent does not
-    // exist is ENOENT, not a free name.
-    let (target, handle) = match reserve_path(&wanted) {
-        Ok(pair) => pair,
+    // After create_dir_all, which makes the download directory where it is
+    // missing. Every way out below that does not settle it takes it away.
+    let mut partial = match Partial::new(&cfg().download_dir, parent) {
+        Ok(partial) => partial,
         Err(e) => {
-            set_state(json!({
-                "state": "failed", "peer": session.peer, "file": name, "error": e.to_string(),
-            }));
+            session.upload_failed(&name, &e.to_string());
             return respond(
                 writer,
                 500,
@@ -2441,12 +2647,10 @@ fn handle_upload(
         }
     };
 
-    match stream_to_disk(reader, &session, handle, &name, length, expected.is_some()) {
+    match stream_to_disk(reader, &session, &mut partial.file, &name, length, expected.is_some()) {
         Err(error) => {
-            let _ = fs::remove_file(&target);
-            set_state(json!({
-                "state": "failed", "peer": session.peer, "file": name, "error": error,
-            }));
+            drop(partial);
+            session.upload_failed(&name, &error);
             respond(writer, 500, Some(&message("Unknown error by receiver")), Outcome::Close)
         }
         Ok(received) => {
@@ -2465,13 +2669,11 @@ fn handle_upload(
             // `size` is the sender's own claim from prepare-upload, so this
             // only compares the sender against itself.
             if received.bytes < declared {
-                let _ = fs::remove_file(&target);
-                set_state(json!({
-                    "state": "failed",
-                    "peer": session.peer,
-                    "file": name,
-                    "error": format!("truncated: {} of {declared} bytes", received.bytes),
-                }));
+                drop(partial);
+                session.upload_failed(
+                    &name,
+                    &format!("truncated: {} of {declared} bytes", received.bytes),
+                );
                 return respond(
                     writer,
                     500,
@@ -2482,32 +2684,47 @@ fn handle_upload(
 
             if let (Some(digest), Some(expected)) = (received.digest, expected) {
                 if digest != expected {
-                    let _ = fs::remove_file(&target);
+                    drop(partial);
                     // Said out loud. Without this the last thing written to
                     // state.json was "receiving 98%", so a transfer that
                     // arrived corrupted and was deleted looked on screen
                     // exactly like one that had stalled -- and five minutes
                     // later the island cleared it as stale, with nothing ever
                     // having reported a failure.
-                    set_state(json!({
-                        "state": "failed",
-                        "peer": session.peer,
-                        "file": name,
-                        "error": "checksum mismatch, so the file was discarded",
-                    }));
+                    session.upload_failed(&name, "checksum mismatch, so the file was discarded");
                     return respond(writer, 422, Some(&message("Checksum mismatch")), outcome);
                 }
             }
+
+            let target = match partial.settle(&wanted) {
+                Ok(target) => target,
+                Err(e) => {
+                    session.upload_failed(&name, &e.to_string());
+                    return respond(
+                        writer,
+                        500,
+                        Some(&message("Unknown error by receiver")),
+                        outcome,
+                    );
+                }
+            };
 
             let finished = claim.arrived(received.bytes);
 
             let outcome = respond(writer, 200, None, outcome);
 
             if finished {
+                // Where a session held one file, the name it really has: an
+                // offered name already taken was given a number, and opening
+                // the offered one would open the older file.
+                let only = (session.files.len() == 1)
+                    .then(|| target.strip_prefix(&cfg().download_dir).unwrap_or(&target))
+                    .map(|path| path.to_string_lossy());
                 set_state(json!({
                     "state": "received",
                     "peer": session.peer,
                     "total": session.files.len(),
+                    "file": only,
                     "dir": cfg().download_dir.to_string_lossy(),
                 }));
                 let mut current = lock(&server.session);
@@ -2525,15 +2742,11 @@ struct Received {
     digest: Option<String>,
 }
 
-/// The body of an upload, written to `target` as it arrives.
+/// The body of an upload, written to `file` as it arrives.
 fn stream_to_disk(
     reader: &mut BufReader<TcpStream>,
     session: &Session,
-    // Taken by value: the handle reserve_path opened, so the bytes go into the
-    // name that was CLAIMED. Reopening the path here would hand the race back
-    // -- another handler could have taken it between the two calls -- and
-    // there is nothing this needs the path for besides writing.
-    mut file: File,
+    file: &mut File,
     name: &str,
     length: u64,
     checksum: bool,
@@ -2653,7 +2866,11 @@ fn handle_cancel(
 
     if let Some(session) = session.filter(|s| cancel_authorised(s, &session_id, client_ip)) {
         session.cancelled.store(true, Ordering::SeqCst);
-        set_state(json!({ "state": "cancelled", "peer": session.peer }));
+        // A sender whose upload failed cancels what is left of its session.
+        // The failure is what the person needs to read, so it stays.
+        if !session.failed.load(Ordering::SeqCst) {
+            set_state(json!({ "state": "cancelled", "peer": session.peer }));
+        }
         *lock(&server.session) = None;
     }
     respond(writer, 200, None, close_if_body(req))
@@ -3406,6 +3623,24 @@ impl Transport for PeerTlsTransport {
     }
 }
 
+/// When a request to a peer is given up.
+#[derive(Debug, Clone, Copy)]
+enum Limits {
+    /// Once it has taken this long, whatever it was doing.
+    Whole(Duration),
+    /// Once the peer has been silent for too long: in being reached, in taking
+    /// the next bytes, and in answering when it has them all. Nothing bounds
+    /// how long the whole of it takes.
+    Silence { connect: Duration, silence: Duration, answer: Duration },
+}
+
+/// An upload's.
+const UPLOAD_LIMITS: Limits = Limits::Silence {
+    connect: UPLOAD_CONNECT_TIMEOUT,
+    silence: UPLOAD_SILENCE,
+    answer: UPLOAD_ANSWER_TIMEOUT,
+};
+
 /// The agent a request to a peer goes through. Every request to one is made
 /// with an agent from here, and the subnet scan's with one for http.
 ///
@@ -3422,8 +3657,17 @@ impl Transport for PeerTlsTransport {
 /// `tls`, an https address is refused. No request to a peer is checked
 /// against the web's certificate authorities, which no LocalSend device's
 /// certificate comes from.
-fn peer_agent(timeout: Duration, tls: Option<Arc<rustls::ClientConfig>>) -> ureq::Agent {
-    let config = ureq::Agent::config_builder().timeout_global(Some(timeout)).proxy(None).build();
+fn peer_agent(limits: Limits, tls: Option<Arc<rustls::ClientConfig>>) -> ureq::Agent {
+    let config = ureq::Agent::config_builder().proxy(None);
+    let config = match limits {
+        Limits::Whole(timeout) => config.timeout_global(Some(timeout)),
+        Limits::Silence { connect, silence, answer } => config
+            .timeout_connect(Some(connect))
+            .timeout_per_write(Some(silence))
+            .timeout_recv_response(Some(answer))
+            .timeout_recv_body(Some(silence)),
+    };
+    let config = config.build();
     ureq::Agent::with_parts(
         config,
         TcpConnector::default().chain(PeerTls { tls }),
@@ -3477,12 +3721,12 @@ impl Target {
         Ok(Target { base, pin: Some(pin) })
     }
 
-    /// The agent for a request to it that gives up after `timeout`. The
+    /// The agent for a request to it that is given up within `limits`. The
     /// first one made for an https peer in a run makes this machine's
     /// certificate, which every later one presents.
-    fn agent(&self, timeout: Duration) -> Result<ureq::Agent, String> {
+    fn agent(&self, limits: Limits) -> Result<ureq::Agent, String> {
         let tls = self.pin.map(pinned_tls).transpose()?;
-        Ok(peer_agent(timeout, tls))
+        Ok(peer_agent(limits, tls))
     }
 }
 
@@ -3516,6 +3760,9 @@ fn describe(error: &ureq::Error) -> String {
         if let Some(mismatch) = other.0.downcast_ref::<PinMismatch>() {
             return mismatch.to_string();
         }
+    }
+    if matches!(error, ureq::Error::Timeout(_)) {
+        return "the other device did not answer in time".to_string();
     }
     error.to_string()
 }
@@ -3652,7 +3899,8 @@ fn inet_socket(kind: libc::c_int, protocol: libc::c_int) -> io::Result<OwnedFd> 
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-/// A UDP socket for the announcement group.
+/// A UDP socket for the announcement group, not yet a member of it where it
+/// is the one that listens (`join_group`).
 ///
 /// SO_REUSEPORT is what lets the LocalSend app and this hold 53317 at the same
 /// time; without it discovery only works when the app is closed.
@@ -3694,17 +3942,17 @@ fn multicast_socket(bind: bool) -> io::Result<UdpSocket> {
             return Err(io::Error::last_os_error());
         }
 
-        let membership = libc::ip_mreq {
-            imr_multiaddr: libc::in_addr { s_addr: u32::from(MULTICAST_GROUP).to_be() },
-            imr_interface: libc::in_addr { s_addr: u32::from(Ipv4Addr::UNSPECIFIED).to_be() },
-        };
-        setsockopt(&owned, libc::IPPROTO_IP, libc::IP_ADD_MEMBERSHIP, &membership)?;
-
         let ttl: libc::c_int = 1;
         setsockopt(&owned, libc::IPPROTO_IP, libc::IP_MULTICAST_TTL, &ttl)?;
 
         Ok(UdpSocket::from(owned))
     }
+}
+
+/// Join the announcement group. The kernel picks the interface by its routes,
+/// so with no network there is none to join on, and it answers ENODEV.
+fn join_group(socket: &UdpSocket) -> io::Result<()> {
+    socket.join_multicast_v4(&MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED)
 }
 
 unsafe fn setsockopt<T>(
@@ -3773,7 +4021,7 @@ fn reply(socket: &UdpSocket, announcer: &Value, info: &DeviceInfo) {
     let Ok(body) = serde_json::to_vec(info) else { return };
     let registered = Target::of(announcer)
         .map_err(|why| why.to_string())
-        .and_then(|target| Ok((target.agent(REGISTER_TIMEOUT)?, target)))
+        .and_then(|target| Ok((target.agent(Limits::Whole(REGISTER_TIMEOUT))?, target)))
         .and_then(|(agent, target)| {
             register_with(&agent, &target.base, &body).map_err(|e| e.to_string())
         });
@@ -3795,6 +4043,24 @@ fn listen(
 ) -> io::Result<()> {
     let socket = Arc::new(multicast_socket(true)?);
     socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+    // The daemon starts with the shell, which may be before the network does.
+    // It used to end here, its HTTP server with it, and nothing started it
+    // again until the next login. What waiting cannot mend, a socket that
+    // could not be made or bound, has already been answered above.
+    let mut said = false;
+    while let Err(e) = join_group(&socket) {
+        if !forever {
+            return Err(e);
+        }
+        if !said {
+            said = true;
+            eprintln!(
+                "no network to find other devices on yet ({e}), so trying again every {} seconds",
+                GROUP_RETRY.as_secs()
+            );
+        }
+        thread::sleep(GROUP_RETRY);
+    }
     announce(&socket, info);
     let deadline = Instant::now() + timeout;
 
@@ -3892,7 +4158,7 @@ fn scan_subnet(peers: &Arc<Peers>, info: &DeviceInfo, timeout: Duration) {
     // One agent shared by the workers rather than one per probe: the Python
     // opened a connection per host too, but building a client 254 times over
     // costs more here than the probe does. The body is shared the same way.
-    let agent = peer_agent(timeout, None);
+    let agent = peer_agent(Limits::Whole(timeout), None);
     let Ok(body) = serde_json::to_vec(info) else { return };
     let next = AtomicUsize::new(0);
     // The Python joined each probe with `timeout + 1` and carried on, so the
@@ -4008,6 +4274,13 @@ fn cmd_daemon(program: &str, argv: &[String]) -> ExitCode {
     }
     let peers = Arc::new(Peers::new(opts.stale));
 
+    // In a thread of its own: a download directory on a share that is not
+    // there yet would hold the daemon up. What arrives meanwhile is safe from
+    // it (`Partial::new`).
+    let _ = thread::Builder::new()
+        .name("localsend-leftovers".into())
+        .spawn(|| remove_leftovers(&cfg().download_dir));
+
     let port = match bind_api() {
         None => {
             eprintln!("could not bind an HTTP port, so receiving is disabled");
@@ -4061,7 +4334,9 @@ fn cmd_daemon(program: &str, argv: &[String]) -> ExitCode {
                 thread::sleep(interval);
                 // If multicast has produced nothing at all after a while, the
                 // network is probably dropping it; try the legacy method once.
-                if !tried_scan && peers.live().is_empty() && scan {
+                // Not before there is a network to ask, or the once is spent
+                // on nothing.
+                if !tried_scan && scan && peers.live().is_empty() && !local_addresses().is_empty() {
                     tried_scan = true;
                     let peers = Arc::clone(&peers);
                     let info = info.clone();
@@ -4084,7 +4359,7 @@ fn cmd_daemon(program: &str, argv: &[String]) -> ExitCode {
 
     match listen(&peers, &info, true, Duration::ZERO) {
         Ok(()) => emit::success(),
-        Err(e) => emit::failure(format!("could not join the discovery group: {e}")),
+        Err(e) => emit::failure(format!("could not listen for other devices: {e}")),
     }
 }
 
@@ -4247,8 +4522,8 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
     // certificate of this machine's, and a send that could not make one has
     // not begun.
     let agents = target
-        .agent(PREPARE_TIMEOUT)
-        .and_then(|prepare| Ok((prepare, target.agent(UPLOAD_TIMEOUT)?)))
+        .agent(Limits::Whole(PREPARE_TIMEOUT))
+        .and_then(|prepare| Ok((prepare, target.agent(UPLOAD_LIMITS)?)))
         .and_then(|agents| Ok((agents, sender_info(&target)?)));
     let ((prepare, upload), info) = match agents {
         Ok(ready) => ready,
@@ -4311,86 +4586,134 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
         return emit::success_with("peer accepted no files");
     }
 
-    if let Err(e) = store::write_json(
+    let recorded = store::write_json(
         cfg().session_file(),
         &SessionRecord { id: &session_id, peer: &peer, direction: "send" },
-    ) {
+    );
+    if let Err(e) = &recorded {
         debug(format_args!("could not record the session: {e}"));
     }
 
-    let mut total_bytes: u64 = 0;
-    for (file_id, _) in tokens.iter() {
-        match files.get(file_id).map(|m| as_int(m.get("size")).max(0) as u64) {
-            Some(size) => total_bytes += size,
-            None => {
-                // The Python raised KeyError here and died with a traceback.
-                return emit::failure(format!(
-                    "the peer returned a token for a file that was not offered: {file_id}"
-                ));
-            }
-        }
+    let sending = Sending {
+        agent: &upload,
+        base: &target.base,
+        session_id: &session_id,
+        alias: &alias,
+        files: &files,
+        paths: &paths,
+    };
+    let result = sending.upload_all(&tokens);
+    // `cancel` takes the session away before it tells the peer, so a session
+    // gone is why the peer stopped this. It says so to the island and to the
+    // peer itself, and `failed` here would write over it.
+    if result.is_err() && recorded.is_ok() && read_own(cfg().session_file()).is_none() {
+        return emit::failure("cancelled");
     }
-    let total_bytes = total_bytes.max(1);
-
-    let mut done_bytes: u64 = 0;
-
-    for (file_id, token) in tokens.iter() {
-        let Some(path) = paths.get(file_id) else {
-            return emit::failure(format!("no local file for {file_id}"));
-        };
-        let size = files.get(file_id).map(|m| as_int(m.get("size")).max(0) as u64).unwrap_or(0);
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-
-        // Streamed rather than read into memory: a multi-gigabyte file would
-        // otherwise be loaded whole before a single byte is sent.
-        let source = match File::open(path) {
-            Ok(f) => f,
-            Err(e) => {
-                set_state(json!({
-                    "state": "failed", "peer": alias, "file": name, "error": e.to_string(),
-                }));
-                return emit::failure(format!("upload of {name} failed: {e}"));
-            }
-        };
-        let mut reader = ProgressReader {
-            source,
-            sent: 0,
-            done_bytes,
-            total_bytes,
-            last_report: None,
-            alias: alias.clone(),
-            file: name.clone(),
-            count: tokens.len(),
-        };
-
-        let token = token.as_str().unwrap_or("");
-        let result =
-            upload_file(&upload, &target.base, &session_id, file_id, token, size, &mut reader);
-
-        if let Err(e) = result {
-            let reason = match e {
-                PeerError::Request(ureq::Error::StatusCode(403)) => {
-                    "invalid token or address".to_string()
-                }
-                PeerError::Request(ureq::Error::StatusCode(409)) => {
-                    "the peer started another session".to_string()
-                }
-                PeerError::Request(ureq::Error::StatusCode(422)) => "checksum mismatch".to_string(),
-                PeerError::Request(ureq::Error::StatusCode(other)) => format!("HTTP {other}"),
-                other => other.to_string(),
-            };
-            set_state(json!({
-                "state": "failed", "peer": alias, "file": name, "error": reason,
-            }));
-            return emit::failure(format!("upload of {name} failed: {reason}"));
-        }
-
-        done_bytes += size;
-    }
-
+    // However it ended, the transfer is over, and there is nothing left for
+    // `cancel` to end.
     let _ = fs::remove_file(cfg().session_file());
+
+    if let Err(failure) = result {
+        set_state(json!({
+            "state": "failed", "peer": alias, "file": failure.file, "error": failure.reason,
+        }));
+        // Told to the peer too, or a receiver waits out its own limit with
+        // the transfer still open, refusing everybody else. Best effort: the
+        // peer may be what failed.
+        if let Ok(agent) = target.agent(Limits::Whole(CANCEL_TIMEOUT)) {
+            let _ = cancel_session(&agent, &target.base, &session_id);
+        }
+        return emit::failure(match failure.file {
+            Some(name) => format!("upload of {name} failed: {}", failure.reason),
+            None => failure.reason,
+        });
+    }
+
     set_state(json!({ "state": "sent", "peer": alias, "total": tokens.len() }));
     emit::success_with(format!("sent {} file(s) to {alias}", tokens.len()))
+}
+
+/// A transfer the peer has accepted, as its files go.
+struct Sending<'a> {
+    agent: &'a ureq::Agent,
+    base: &'a str,
+    session_id: &'a str,
+    alias: &'a str,
+    files: &'a Ordered,
+    paths: &'a HashMap<String, PathBuf>,
+}
+
+/// Why it ended early, and over which file, where it was one's.
+#[derive(Debug)]
+struct SendFailure {
+    file: Option<String>,
+    reason: String,
+}
+
+impl Sending<'_> {
+    /// Every file the peer gave a token for, in its order. An error is
+    /// answered in one place, `cmd_send`: answered where each was met, some
+    /// left the session file behind for a later `cancel` to find, and some
+    /// left the island waiting.
+    fn upload_all(&self, tokens: &Ordered) -> Result<(), SendFailure> {
+        let mut going: Vec<(&str, &str, &Path, u64)> = Vec::new();
+        for (file_id, token) in tokens.iter() {
+            let offered = self.files.get(file_id).zip(self.paths.get(file_id));
+            let Some((meta, path)) = offered else {
+                // The Python raised KeyError here and died with a traceback.
+                return Err(SendFailure {
+                    file: None,
+                    reason: format!(
+                        "the peer returned a token for a file that was not offered: {file_id}"
+                    ),
+                });
+            };
+            let size = as_int(meta.get("size")).max(0) as u64;
+            going.push((file_id, token.as_str().unwrap_or(""), path, size));
+        }
+        let total_bytes = going.iter().map(|(.., size)| size).sum::<u64>().max(1);
+
+        let mut done_bytes: u64 = 0;
+        for (file_id, token, path, size) in going {
+            let name =
+                path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let failed = |reason: String| SendFailure { file: Some(name.clone()), reason };
+
+            // Streamed rather than read into memory: a multi-gigabyte file
+            // would otherwise be loaded whole before a single byte is sent.
+            let source = File::open(path).map_err(|e| failed(e.to_string()))?;
+            let mut reader = ProgressReader {
+                source,
+                sent: 0,
+                done_bytes,
+                total_bytes,
+                last_report: None,
+                alias: self.alias.to_string(),
+                file: name.clone(),
+                count: tokens.len(),
+            };
+            upload_file(self.agent, self.base, self.session_id, file_id, token, size, &mut reader)
+                .map_err(|e| {
+                    failed(match e {
+                        PeerError::Request(ureq::Error::StatusCode(403)) => {
+                            "invalid token or address".to_string()
+                        }
+                        PeerError::Request(ureq::Error::StatusCode(409)) => {
+                            "the peer started another session".to_string()
+                        }
+                        PeerError::Request(ureq::Error::StatusCode(422)) => {
+                            "checksum mismatch".to_string()
+                        }
+                        PeerError::Request(ureq::Error::StatusCode(other)) => {
+                            format!("HTTP {other}")
+                        }
+                        other => other.to_string(),
+                    })
+                })?;
+            done_bytes += size;
+        }
+        Ok(())
+    }
 }
 
 /// A file being uploaded, reporting progress as it is read.
@@ -4434,7 +4757,12 @@ impl Read for ProgressReader {
     }
 }
 
-/// Spec 4.3, from whichever side is running.
+/// Spec 4.3, for an upload this machine is sending, which is the one transfer
+/// that leaves a session to cancel by.
+///
+/// With none, nothing is written. It used to say cancelled whatever was going
+/// on, over a send the other person had yet to answer, which then went when
+/// they did, and over a transfer arriving, which went on.
 fn cmd_cancel() -> ExitCode {
     if let Some(refused) = refused_run_dir() {
         return refused;
@@ -4443,17 +4771,25 @@ fn cmd_cancel() -> ExitCode {
     let id = session.get("id").and_then(Value::as_str).unwrap_or("");
     let peer = session.get("peer");
 
-    if !id.is_empty() && peer.map(|p| truthy(Some(p))).unwrap_or(false) {
-        // Best effort: the peer may already have gone, and the local state
-        // still has to be cleared. A peer that cannot be reached as it is
-        // recorded -- no address, or https with no fingerprint to hold it to
-        // -- is not told at all.
-        if let Some(Ok(target)) = peer.map(Target::of) {
-            if let Ok(agent) = target.agent(CANCEL_TIMEOUT) {
-                let _ = cancel_session(&agent, &target.base, id);
-            }
+    if id.is_empty() || !truthy(peer) {
+        return emit::success_with(
+            "there is no upload under way to cancel. A send still waiting for an answer is \
+             stopped with Ctrl+C in its own terminal",
+        );
+    }
+
+    // Taken away before the peer is told, which is how the send it ends knows
+    // that it was cancelled and did not fail.
+    let _ = fs::remove_file(cfg().session_file());
+
+    // Best effort: the peer may already have gone, and the local state still
+    // has to be cleared. A peer that cannot be reached as it is recorded -- no
+    // address, or https with no fingerprint to hold it to -- is not told at
+    // all.
+    if let Some(Ok(target)) = peer.map(Target::of) {
+        if let Ok(agent) = target.agent(Limits::Whole(CANCEL_TIMEOUT)) {
+            let _ = cancel_session(&agent, &target.base, id);
         }
-        let _ = fs::remove_file(cfg().session_file());
     }
 
     set_state(json!({ "state": "cancelled" }));
@@ -5843,6 +6179,113 @@ mod tests {
         assert!(!session.abandoned(touched + SESSION_IDLE_TIMEOUT - Duration::from_secs(1)));
     }
 
+    #[test]
+    fn a_sender_may_start_again_over_its_own_session_and_nobody_elses() {
+        let mut files = Ordered::default();
+        files.push("one".into(), json!({"fileName": "a.txt", "size": 1}));
+        files.push("two".into(), json!({"fileName": "b.txt", "size": 1}));
+        let session = Session::new("phone", files, "10.0.0.2").expect("a session");
+        let now = Instant::now();
+        let later = now + SESSION_GAP + Duration::from_secs(5);
+        let phone = |at| session.replaceable_by("10.0.0.2", at);
+
+        let upload = session.begin_upload("one").expect("the upload");
+        assert!(!phone(later), "a file of it is arriving");
+        *lock(&session.last_seen) = now - SESSION_GAP * 2;
+        assert!(!upload.arrived(1));
+        assert!(!phone(now), "slow to write out, and the next file is on its way");
+        assert!(phone(later), "nothing came of it, and the sender is back");
+        assert!(!session.replaceable_by("10.0.0.9", later), "another device waits");
+
+        let upload = session.begin_upload("two").expect("the upload");
+        session.failed.store(true, Ordering::SeqCst);
+        assert!(!phone(now), "said to have failed, and its handler not yet done");
+        drop(upload);
+        assert!(phone(now), "the upload failed, and the sender may start again at once");
+
+        let upload = session.begin_upload("two").expect("the same file, tried again");
+        assert!(upload.arrived(1));
+        assert!(!phone(later), "every file has arrived, and that is about to be said");
+    }
+
+    // ── an upload's limits ───────────────────────────────────────────────────
+
+    /// A receiver that reads an upload `chunk` bytes at a time with `pause`
+    /// between, and answers 200 once it has `length` of them. With no pause
+    /// it reads the head and then nothing.
+    fn slow_receiver(length: usize, chunk: usize, pause: Option<Duration>) -> u16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        let port = listener.local_addr().expect("its address").port();
+        thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut buffer = vec![0u8; chunk];
+            let Some(pause) = pause else {
+                let _ = stream.read(&mut buffer[..1024]);
+                thread::sleep(Duration::from_secs(20));
+                return;
+            };
+            let mut read = 0;
+            while read < length {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => read += n,
+                }
+                thread::sleep(pause);
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        });
+        port
+    }
+
+    const SHORT: Limits = Limits::Silence {
+        connect: Duration::from_secs(5),
+        silence: Duration::from_millis(500),
+        answer: Duration::from_secs(5),
+    };
+
+    #[test]
+    fn an_upload_is_ended_by_silence_and_not_by_its_length() {
+        const LENGTH: usize = 24 * 1024 * 1024;
+        let send = |port: u16| {
+            let started = Instant::now();
+            let base = format!("http://127.0.0.1:{port}{API}");
+            let mut source = io::repeat(7).take(LENGTH as u64);
+            let agent = peer_agent(SHORT, None);
+            let result = upload_file(&agent, &base, "s", "f", "t", LENGTH as u64, &mut source);
+            (result, started.elapsed())
+        };
+
+        // Slower, whole, than the longest silence allowed, and never silent
+        // for that long.
+        let (result, took) =
+            send(slow_receiver(LENGTH, 512 * 1024, Some(Duration::from_millis(25))));
+        assert!(result.is_ok(), "a slow upload was given up after {took:?}: {result:?}");
+        assert!(took > Duration::from_millis(600), "too quick to have shown anything: {took:?}");
+
+        let (result, took) = send(slow_receiver(LENGTH, 64 * 1024, None));
+        let error = result.expect_err("a peer that stops taking bytes");
+        assert_eq!(error.to_string(), "the other device did not answer in time");
+        assert!(took < Duration::from_secs(5), "after {took:?}");
+
+        let real = peer_agent(UPLOAD_LIMITS, None);
+        let limits = real.config().timeouts();
+        assert_eq!((limits.global, limits.per_call, limits.send_body), (None, None, None));
+    }
+
+    #[test]
+    fn an_upload_to_a_silent_https_peer_ends_too() {
+        let peer = tls_peer();
+        let target = Target::of(&peer.listed(&peer.fingerprint)).expect("a peer");
+        let agent = target.agent(SHORT).expect("an agent");
+        let length = 24 * 1024 * 1024;
+        let started = Instant::now();
+        let mut source = io::repeat(7).take(length);
+        let error = upload_file(&agent, &target.base, STALLS, "f", "t", length, &mut source)
+            .expect_err("a peer that stops reading");
+        assert_eq!(error.to_string(), "the other device did not answer in time");
+        assert!(started.elapsed() < Duration::from_secs(5), "after {:?}", started.elapsed());
+    }
+
     // ── the PIN gate ─────────────────────────────────────────────────────────
 
     #[test]
@@ -6634,72 +7077,136 @@ mod tests {
         assert!(!truthy(None));
     }
 
+    /// Both ways a received file is given its name, the second being the
+    /// first's where the filesystem has no RENAME_NOREPLACE.
+    const RENAMES: [fn(&Path, &Path) -> io::Result<()>; 2] = [rename_to_new, rename_over_reserved];
+
     #[test]
-    fn reserve_path_takes_a_free_name_and_numbers_the_rest() {
-        let dir = std::env::temp_dir().join(format!("qs-localsend-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::create_dir_all(&dir);
-        let target = dir.join("file.txt");
+    fn a_received_file_takes_a_free_name_and_never_anothers() {
+        for (n, rename) in RENAMES.into_iter().enumerate() {
+            let dir = scratch(&format!("names-{n}"));
+            let settle = |bytes: &str, wanted: &str| {
+                let from = dir.join("arriving");
+                fs::write(&from, bytes).expect("writes");
+                let path =
+                    take_free_name(&dir.join(wanted), |to| rename(&from, to)).expect("a name");
+                assert!(!from.exists(), "renamed, not copied");
+                (path.file_name().unwrap_or_default().to_string_lossy().into_owned(), path)
+            };
+            assert_eq!(settle("one", "file.txt").0, "file.txt");
+            assert_eq!(settle("two", "file.txt").0, "file (1).txt");
+            assert_eq!(settle("three", "file.txt").0, "file (2).txt");
+            assert_eq!(fs::read_to_string(dir.join("file.txt")).expect("the first"), "one");
+            assert_eq!(fs::read_to_string(dir.join("file (1).txt")).expect("the second"), "two");
 
-        // The name it was asked for, and the file now exists: the reservation
-        // is the creation, which is the whole point.
-        let (first, _handle) = reserve_path(&target).expect("a free name");
-        assert_eq!(first, target);
-        assert!(target.exists());
+            // A dotfile has no suffix to preserve, as Path.suffix said.
+            assert_eq!(settle("dot", ".bashrc").0, ".bashrc");
+            assert_eq!(settle("dot", ".bashrc").0, ".bashrc (1)");
 
-        let (second, _handle) = reserve_path(&target).expect("the next number");
-        assert_eq!(second, dir.join("file (1).txt"));
+            // A link is a name taken, wherever it leads.
+            std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("link.txt")).expect("a link");
+            assert_eq!(settle("four", "link.txt").0, "link (1).txt");
 
-        let (third, _handle) = reserve_path(&target).expect("and the next");
-        assert_eq!(third, dir.join("file (2).txt"));
-
-        // A dotfile has no suffix to preserve, as Path.suffix said.
-        let dotfile = dir.join(".bashrc");
-        let (dot, _handle) = reserve_path(&dotfile).expect("a free dotfile");
-        assert_eq!(dot, dotfile);
-        let (dot_again, _handle) = reserve_path(&dotfile).expect("the next dotfile");
-        assert_eq!(dot_again, dir.join(".bashrc (1)"));
-
-        let _ = fs::remove_dir_all(&dir);
+            let gone = rename(&dir.join("not-there"), &dir.join("new.txt"));
+            assert!(gone.is_err() && !dir.join("new.txt").exists(), "nothing left of a failure");
+        }
     }
 
     #[test]
-    fn reserve_path_hands_two_threads_two_different_files() {
+    fn eight_files_of_one_name_settling_at_once_are_eight_files() {
         // The race the old check-then-create lost. Every thread asks for the
         // same name at the same time; each must come away with its own, and
-        // the bytes each writes must still be there at the end -- a name
-        // handed out twice shows up here as a file holding somebody else's
-        // marker, or as fewer files than threads.
-        let dir = std::env::temp_dir().join(format!("qs-localsend-race-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::create_dir_all(&dir);
-        let target = Arc::new(dir.join("photo.jpg"));
+        // the bytes each wrote must still be there at the end.
+        for (n, rename) in RENAMES.into_iter().enumerate() {
+            let dir = scratch(&format!("race-{n}"));
+            let root = dir.path().to_path_buf();
+            let start = Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8u8)
+                .map(|id| {
+                    let (root, start) = (root.clone(), Arc::clone(&start));
+                    thread::spawn(move || {
+                        let from = root.join(format!("arriving-{id}"));
+                        fs::write(&from, [id]).expect("writes");
+                        start.wait();
+                        take_free_name(&root.join("photo.jpg"), |to| rename(&from, to))
+                            .expect("a name of its own")
+                    })
+                })
+                .collect();
+            let mut taken: Vec<PathBuf> =
+                handles.into_iter().map(|h| h.join().expect("no panic")).collect();
+            taken.sort();
+            taken.dedup();
+            assert_eq!(taken.len(), 8, "eight threads, eight distinct names");
 
-        let start = Arc::new(std::sync::Barrier::new(8));
-        let mut handles = Vec::new();
-        for id in 0..8u8 {
-            let target = Arc::clone(&target);
-            let start = Arc::clone(&start);
-            handles.push(thread::spawn(move || {
-                start.wait();
-                let (path, mut file) = reserve_path(&target).expect("a name of its own");
-                file.write_all(&[id]).expect("writes");
-                path
-            }));
+            let mut markers: Vec<u8> =
+                taken.iter().map(|p| fs::read(p).expect("still there")[0]).collect();
+            markers.sort();
+            assert_eq!(markers, (0..8u8).collect::<Vec<_>>(), "nobody overwrote anybody");
         }
+    }
 
-        let mut taken: Vec<PathBuf> =
-            handles.into_iter().map(|h| h.join().expect("no panic")).collect();
-        taken.sort();
-        taken.dedup();
-        assert_eq!(taken.len(), 8, "eight threads, eight distinct names");
+    /// What is in `dir`, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("the directory")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
 
-        let mut markers: Vec<u8> =
-            taken.iter().map(|p| fs::read(p).expect("still there")[0]).collect();
-        markers.sort();
-        assert_eq!(markers, (0..8u8).collect::<Vec<_>>(), "nobody overwrote anybody");
+    #[test]
+    fn a_file_arriving_is_hidden_until_it_is_whole_and_gone_where_it_fails() {
+        let dir = scratch("partial");
+        let inside = dir.join("Trip");
+        fs::create_dir_all(&inside).expect("a folder");
 
-        let _ = fs::remove_dir_all(&dir);
+        let mut partial = Partial::new(&dir, &inside).expect("a partial");
+        partial.file.write_all(b"half").expect("writes");
+        let names = names_in(&dir);
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(is_part_name(&names[0]), "said not to be whole: {names:?}");
+        assert!(names_in(&inside).is_empty(), "and nothing under its own name");
+        drop(partial);
+        assert_eq!(names_in(&dir), ["Trip"], "a failure leaves nothing");
+
+        let mut partial = Partial::new(&dir, &inside).expect("a partial");
+        partial.file.write_all(b"whole").expect("writes");
+        let path = partial.settle(&inside.join("a.txt")).expect("its name");
+        assert_eq!(path, inside.join("a.txt"));
+        assert_eq!(fs::read(&path).expect("the file"), b"whole");
+        assert_eq!(names_in(&dir), ["Trip"]);
+    }
+
+    #[test]
+    fn a_daemon_starting_removes_what_an_earlier_one_left_and_nothing_else() {
+        let dir = scratch("leftovers");
+        let id = "0123abcd-0123-4abc-8abc-0123456789ab";
+        let left = format!("{PART_PREFIX}{id}{PART_SUFFIX}");
+        let others = [
+            format!("{PART_PREFIX}notes{PART_SUFFIX}"),
+            format!("{PART_PREFIX}{id}.txt"),
+            format!("{id}{PART_SUFFIX}"),
+            "film.mkv.part".to_string(),
+        ];
+        for name in others.iter().chain([&left]) {
+            fs::write(dir.join(name), b"x").expect("writes");
+        }
+        // A link by that name, whose target is somebody's file.
+        let link = format!("{PART_PREFIX}{}{PART_SUFFIX}", id.replace('0', "1"));
+        std::os::unix::fs::symlink(dir.join("film.mkv.part"), dir.join(&link)).expect("a link");
+        // And one still arriving, in another daemon.
+        let arriving = Partial::new(&dir, &dir).expect("a partial");
+
+        remove_leftovers(&dir);
+
+        let mut expected = others.to_vec();
+        expected.push(link);
+        expected.push(arriving.path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        expected.sort();
+        assert_eq!(names_in(&dir), expected);
     }
 
     #[test]
@@ -7331,6 +7838,9 @@ mod tests {
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()))
     }
 
+    /// The session whose upload the stand-in stops reading at the head.
+    const STALLS: &str = "stalls";
+
     fn tls_peer() -> TlsPeer {
         let key = rcgen::KeyPair::generate().expect("a key");
         let cert = rcgen::CertificateParams::default().self_signed(&key).expect("a certificate");
@@ -7414,6 +7924,10 @@ mod tests {
             .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
             .and_then(|(_, value)| value.trim().parse::<usize>().ok())
             .unwrap_or(0);
+        if target.contains(&format!("sessionId={STALLS}")) {
+            thread::sleep(Duration::from_secs(20));
+            return;
+        }
         while bytes.len() < head + 4 + length {
             if !more(tls, &mut bytes, seen) {
                 return;
@@ -7475,7 +7989,7 @@ mod tests {
     /// The peer as `send` and `cancel` reach it, listed with `fingerprint`.
     fn reaching(peer: &TlsPeer, fingerprint: &str) -> (Target, ureq::Agent) {
         let target = Target::of(&peer.listed(fingerprint)).expect("a peer that can be reached");
-        let agent = target.agent(Duration::from_secs(10)).expect("an agent for it");
+        let agent = target.agent(Limits::Whole(Duration::from_secs(10))).expect("an agent for it");
         (target, agent)
     }
 
@@ -7585,7 +8099,7 @@ mod tests {
     #[test]
     fn an_agent_made_for_plain_http_never_reaches_an_https_address() {
         let peer = tls_peer();
-        let error = peer_agent(Duration::from_secs(10), None)
+        let error = peer_agent(Limits::Whole(Duration::from_secs(10)), None)
             .post(format!("https://127.0.0.1:{}{API}/register", peer.port))
             .send(&b"{}"[..])
             .expect_err("refused");

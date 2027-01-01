@@ -27,10 +27,11 @@
 # sender, offering sizes that would make the prompt small, uploading one file
 # twice and naming one file twice; an announcement neither daemon can register
 # with, from a stand-in listening on the group's own address, which their
-# answers reach only if they are sent to the group; and a burst of three
-# hundred announcements, over which alpha's threads are counted. What each
-# prints, and each file under $RUN/localsend that JayOS's island and doctor
-# read, is held to contract/.
+# answers reach only if they are sent to the group; a burst of three hundred
+# announcements, over which alpha's threads are counted; and a receive cut
+# short by its sender and by its daemon, with one into a folder that is a bind
+# mount. What each prints, and each file under $RUN/localsend that JayOS's
+# island and doctor read, is held to contract/.
 #
 # A NETWORK OF ITS OWN. The daemon joins 224.0.0.167 and announces the machine
 # there, and discover's subnet scan probes the networks it is on: run on the
@@ -281,6 +282,44 @@ else
 fi
 
 echo
+echo "a daemon started before there is a network"
+# In a network namespace of its own with its loopback still down, as a login
+# finds the machine before Wi-Fi is up. The group cannot be joined; the
+# daemon has to be there when it can.
+prefix solo
+unshare --net -- "${PREFIX[@]}" "$BIN" daemon --interval 1 --no-scan >"$WORK/offline.out" 2>"$WORK/offline.err" &
+DAEMONS+=("$!")
+OFFLINE=$!
+if ! command -v nsenter >/dev/null 2>&1; then
+    skip "a daemon started before there is a network not exercised: nsenter (util-linux) is not installed"
+elif until_true 50 grep -qs 'no network to find other devices on yet' "$WORK/offline.err"; then
+    inside=(nsenter --net="/proc/$OFFLINE/ns/net" --)
+    sleep 4
+    check "with no network it says so once, tries again and goes on running" "running|1" \
+        "$(kill -0 "$OFFLINE" 2>/dev/null && echo running || echo stopped)|$(grep -c 'no network' "$WORK/offline.err")"
+    "${inside[@]}" python3 -I "$NET" loopback
+    check "its HTTP server answering all along" "solo" \
+        "$("${inside[@]}" curl -s --noproxy '*' --max-time 5 "http://127.0.0.1:$DEFAULT/api/localsend/v2/info" | jq -r .alias)"
+    found_offline() {
+        prefix gamma
+        "${inside[@]}" "${PREFIX[@]}" "$BIN" discover --no-scan --timeout 2 2>/dev/null \
+            | jq -e --arg f "$(fingerprint solo)" 'any(.fingerprint == $f)' >/dev/null
+    }
+    check "and once there is a network, another device finds it" "found" \
+        "$(until_true 5 found_offline && echo found || { echo "not found"; cat "$WORK/offline.err"; })"
+else
+    bad "a daemon with no network did not say so: $(head -c 300 "$WORK/offline.err")"
+fi
+kill "$OFFLINE" 2>/dev/null
+wait "$OFFLINE" 2>/dev/null
+# discover has no later to wait for.
+prefix gamma
+unshare --net -- "${PREFIX[@]}" "$BIN" discover --no-scan --timeout 1 >"$WORK/out" 2>/dev/null
+ST=$?
+check "discover with no network: exit 1, saying so" "1|1" \
+    "$ST|$(jq -r .error "$WORK/out" | grep -c '^could not join the discovery group: ')"
+
+echo
 echo "a daemon and discover, over a runtime directory open to others, and over a link"
 # QS_RUN_LOCALSEND naming a directory of this account's own that others may
 # write, as an earlier version made it under a umask of 002: each makes it
@@ -444,8 +483,8 @@ check "and both files are in beta's inbox, from its settings' ~/inbox, byte for 
 # The receiver answers the last upload before it records the transfer, so
 # its state is waited for rather than read once.
 if until_true 50 grep -qs '"state": "received"' "$B/state.json"; then
-    check "beta's state says received, from alpha, two files, and where they went" "received|alpha|2|$INBOX" \
-        "$(jq -r '[.state, .peer, .total, .dir] | map(tostring) | join("|")' "$B/state.json")"
+    check "beta's state says received, from alpha, two files, and where they went, naming neither" "received|alpha|2|$INBOX|no" \
+        "$(jq -r '[.state, .peer, .total, .dir, (if has("file") then "yes" else "no" end)] | map(tostring) | join("|")' "$B/state.json")"
 else
     bad "beta's state never said received: $(cat "$B/state.json" 2>&1)"
 fi
@@ -456,6 +495,9 @@ check "and alpha's session, which cancel would end, is gone with the transfer" "
 send_to alpha "$FB" accept "$WORK/note.txt" --pin 2468
 check "the same file again: sent, and kept beside the first under the next free name" "0|same" \
     "$(cat "$WORK/send.status")|$(cmp -s "$WORK/note.txt" "$INBOX/note (1).txt" && echo same)"
+until_true 50 grep -qs '"state": "received"' "$B/state.json"
+check "and beta's state names that one file as it really is, in the directory it names" "received|1|$INBOX|note (1).txt" \
+    "$(jq -r '[.state, .total, .dir, .file] | map(tostring) | join("|")' "$B/state.json")"
 
 # The PIN from a file of alpha's own, which no other account can read, where
 # --pin's is in argv for every account to.
@@ -626,9 +668,10 @@ fi
 
 echo
 echo "cancel, as alpha, with nothing in flight"
+BEFORE=$(cat "$A/state.json")
 ST=$(run_as alpha cancel)
-check "exit 0, said, and alpha's state says cancelled" '0|{"message":"cancelled","ok":true}|cancelled' \
-    "$ST|$(cat "$WORK/out")|$(jq -r .state "$A/state.json")"
+check "exit 0, saying there is no upload to cancel, and alpha's state left as it was" '0|1|same' \
+    "$ST|$(jq -r .message "$WORK/out" | grep -c '^there is no upload under way to cancel')|$([[ "$(cat "$A/state.json")" == "$BEFORE" ]] && echo same)"
 check "and its envelope carries only keys reply-keys.txt names" "" "$(unlisted_keys "$CONTRACT/reply-keys.txt" "$WORK/out")"
 
 echo
@@ -680,4 +723,91 @@ for device in alpha beta; do
     check "$device's daemon ran to the end, and is stopped by the suite, not by a fault" "running" \
         "$(kill -0 "${PID_OF[$device]}" 2>/dev/null && echo running || { echo stopped; tail -n 3 "$WORK/$device/daemon.err"; })"
 done
+echo
+echo "a receive cut short: by its sender, and by the daemon ending"
+rm -f "${SOLO:?}/port.json"
+start solo --no-scan
+SOLO_IN="$WORK/solo/home/Downloads/LocalSend"
+until_true 50 test -s "$SOLO/port.json"
+API_AT="$(jq -r .port "$SOLO/port.json")/api/localsend/v2"
+head -c 4000000 /dev/zero > "$WORK/four.bin"
+ONE='{"info":{"alias":"curl","fingerprint":"curl"},"files":{"f1":{"id":"f1","fileName":"Trip/four.bin","size":4000000}}}'
+# offer <address>: one file offered to solo and accepted, the grant in
+# $WORK/granted and its status echoed. The address is the one it is sent to,
+# which is also the one it comes from.
+offer() {
+    local offering
+    rm -f "$SOLO/state.json"
+    http "http://$1:$API_AT/prepare-upload" -X POST -H 'Content-Type: application/json' --data "$ONE" > "$WORK/granted.status" &
+    offering=$!
+    until_true 30 grep -qs '"state": "pending"' "$SOLO/state.json" && printf 'accept' > "$SOLO/decision"
+    wait "$offering"
+    cp "$WORK/body" "$WORK/granted"
+    cat "$WORK/granted.status"
+}
+# trickle: the file uploaded slowly, in the background, its pid in TRICKLE.
+trickle() {
+    curl -s --noproxy '*' --limit-rate 400K -o /dev/null -X POST --data-binary "@$WORK/four.bin" \
+        "http://127.0.0.1:$API_AT/upload?sessionId=$(jq -r .sessionId "$WORK/granted")&fileId=f1&token=$(jq -r .files.f1 "$WORK/granted")" &
+    TRICKLE=$!
+}
+# Everything in the download directory that is not a directory, the uuid of a
+# file still arriving left out.
+arrived() { (cd "$SOLO_IN" 2>/dev/null && find . -type f | sed -E 's/-[0-9a-f]{8}-[0-9a-f-]{27}\.part$/-ID.part/' | LC_ALL=C sort | paste -sd'|' -); }
+arriving() { [[ "$(arrived)" == *ID.part* ]] && grep -qs '"state": "receiving"' "$SOLO/state.json"; }
+says() { grep -qs "\"state\": \"$1\"" "$SOLO/state.json"; }
+
+ST=$(offer 127.0.0.1)
+trickle
+until_true 50 arriving
+check "a file arriving is hidden and named as not whole, with nothing under its own name" "200|./.jayos-localsend-ID.part" \
+    "$ST|$(arrived)"
+ST=$(http "http://127.0.0.1:$API_AT/prepare-upload" -X POST -H 'Content-Type: application/json' --data "$ONE")
+check "while it is, another request from its own sender is blocked" "409" "$ST"
+kill "$TRICKLE" 2>/dev/null
+wait "$TRICKLE" 2>/dev/null
+until_true 50 says failed
+check "its sender gone: the state says failed, and nothing of it is left" "failed|" "$(jq -r .state "$SOLO/state.json")|$(arrived)"
+ST=$(http "http://192.0.2.1:$API_AT/prepare-upload" -X POST -H 'Content-Type: application/json' --data "$ONE")
+check "another device is still told to wait" "409" "$ST"
+check "and the sender, trying again at once, is asked about and accepted" "200" "$(offer 127.0.0.1)"
+
+trickle
+until_true 50 arriving
+kill "$TRICKLE" 2>/dev/null
+wait "$TRICKLE" 2>/dev/null
+until_true 50 says failed
+ST=$(http "http://127.0.0.1:$API_AT/cancel?sessionId=$(jq -r .sessionId "$WORK/granted")" -X POST)
+check "a sender that fails and then cancels: the state still says failed" "200|failed" "$ST|$(jq -r .state "$SOLO/state.json")"
+check "and the next device is asked about at once" "200" "$(offer 192.0.2.1)"
+ST=$(http "http://192.0.2.1:$API_AT/cancel?sessionId=$(jq -r .sessionId "$WORK/granted")" -X POST)
+
+# A folder bound from elsewhere on the same filesystem is on the same device,
+# and no rename goes into it from outside it.
+mkdir -p "$SOLO_IN/Trip" "$WORK/elsewhere"
+if mount --bind "$WORK/elsewhere" "$SOLO_IN/Trip" 2>/dev/null; then
+    ST=$(offer 127.0.0.1)
+    ST+="|$(http "http://127.0.0.1:$API_AT/upload?sessionId=$(jq -r .sessionId "$WORK/granted")&fileId=f1&token=$(jq -r .files.f1 "$WORK/granted")" \
+        -X POST -H 'Expect:' --data-binary "@$WORK/four.bin")"
+    check "a file for a folder that is a bind mount arrives, and nothing is left beside it" "200|200|same|./Trip/four.bin" \
+        "$ST|$(cmp -s "$WORK/four.bin" "$WORK/elsewhere/four.bin" && echo same)|$(arrived)"
+    umount "$SOLO_IN/Trip"
+    rm -f "${WORK:?}/elsewhere/four.bin"
+else
+    skip "a folder that is a bind mount not exercised: nothing can be bound here"
+fi
+
+ST=$(offer 127.0.0.1)
+trickle
+until_true 50 arriving
+stop solo
+wait "$TRICKLE" 2>/dev/null
+check "the daemon ended in the middle of one: what is left is still named as not whole" "200|./.jayos-localsend-ID.part" \
+    "$ST|$(arrived)"
+start solo --no-scan
+nothing_left() { [[ -z "$(arrived)" ]]; }
+until_true 50 nothing_left
+check "and the next daemon takes it away" "" "$(arrived)"
+stop solo
+
 summary

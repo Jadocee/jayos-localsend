@@ -3,7 +3,7 @@ name = "jayos-localsend"
 description = "LocalSend for the JayOS shell: the LocalSend v2 protocol, spoken by the command the shell runs to find devices nearby, receive from them, send to them and share files to a browser"
 # VERSION, written out; tests/shell/test-packaging.sh holds this, VERSION and
 # packaging/arch/PKGBUILD's pkgver to each other.
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 # The newest stable Rust, which the build is held to and the MSRV-aware
 # resolver reads: it picks the newest version of each dependency whose floor
