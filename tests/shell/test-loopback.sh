@@ -281,6 +281,44 @@ else
 fi
 
 echo
+echo "a daemon started before there is a network"
+# In a network namespace of its own with its loopback still down, as a login
+# finds the machine before Wi-Fi is up. The group cannot be joined; the
+# daemon has to be there when it can.
+prefix solo
+unshare --net -- "${PREFIX[@]}" "$BIN" daemon --interval 1 --no-scan >"$WORK/offline.out" 2>"$WORK/offline.err" &
+DAEMONS+=("$!")
+OFFLINE=$!
+if ! command -v nsenter >/dev/null 2>&1; then
+    skip "a daemon started before there is a network not exercised: nsenter (util-linux) is not installed"
+elif until_true 50 grep -qs 'no network to find other devices on yet' "$WORK/offline.err"; then
+    inside=(nsenter --net="/proc/$OFFLINE/ns/net" --)
+    sleep 4
+    check "with no network it says so once, tries again and goes on running" "running|1" \
+        "$(kill -0 "$OFFLINE" 2>/dev/null && echo running || echo stopped)|$(grep -c 'no network' "$WORK/offline.err")"
+    "${inside[@]}" python3 -I "$NET" loopback
+    check "its HTTP server answering all along" "solo" \
+        "$("${inside[@]}" curl -s --noproxy '*' --max-time 5 "http://127.0.0.1:$DEFAULT/api/localsend/v2/info" | jq -r .alias)"
+    found_offline() {
+        prefix gamma
+        "${inside[@]}" "${PREFIX[@]}" "$BIN" discover --no-scan --timeout 2 2>/dev/null \
+            | jq -e --arg f "$(fingerprint solo)" 'any(.fingerprint == $f)' >/dev/null
+    }
+    check "and once there is a network, another device finds it" "found" \
+        "$(until_true 5 found_offline && echo found || { echo "not found"; cat "$WORK/offline.err"; })"
+else
+    bad "a daemon with no network did not say so: $(head -c 300 "$WORK/offline.err")"
+fi
+kill "$OFFLINE" 2>/dev/null
+wait "$OFFLINE" 2>/dev/null
+# discover has no later to wait for.
+prefix gamma
+unshare --net -- "${PREFIX[@]}" "$BIN" discover --no-scan --timeout 1 >"$WORK/out" 2>/dev/null
+ST=$?
+check "discover with no network: exit 1, saying so" "1|1" \
+    "$ST|$(jq -r .error "$WORK/out" | grep -c '^could not join the discovery group: ')"
+
+echo
 echo "a daemon and discover, over a runtime directory open to others, and over a link"
 # QS_RUN_LOCALSEND naming a directory of this account's own that others may
 # write, as an earlier version made it under a umask of 002: each makes it

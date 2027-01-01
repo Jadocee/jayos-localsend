@@ -41,7 +41,7 @@ getrandom(2), and none is made where it fails.
 
 | Verb | Serves | Prints | Exit |
 |---|---|---|---|
-| `daemon [--interval S] [--stale S] [--no-scan]` | JayOS's island, which starts it bare while LocalSend is on | nothing while it runs | runs until stopped; 1 where it cannot join the discovery group |
+| `daemon [--interval S] [--stale S] [--no-scan]` | JayOS's island, which starts it bare while LocalSend is on | nothing while it runs | runs until stopped; 1 where it cannot listen on the discovery port. With no network it waits for one |
 | `discover [-t S \| --timeout S] [--no-scan]` | `localsend-send.sh`, which picks a device from it | a list of peers | 0, or 1 where it cannot join the group |
 | `send <peer> <file>... [--pin N \| --pin-file PATH] [--checksum]` | `localsend-send.sh`, with a fingerprint | the envelope | 0 sent, 1 not |
 | `cancel` | a person | the envelope | 0, with or without an upload to cancel |
@@ -72,6 +72,17 @@ one JSON document: the page and the scripts parse it whole. **Run**: every
 verb's stdout, in `test-cli.sh` and `test-loopback.sh`.
 
 ## The daemon
+
+**Starting before the network.** The shell starts the daemon at the login,
+which may be before Wi-Fi has an address, and the kernel has then no interface
+to join the discovery group on. The daemon says so once on stderr and tries
+again every three seconds, its HTTP server answering meanwhile; it used to
+end there, and nothing started it again until the next login. A port it
+cannot bind is not mended by waiting, and is still exit 1, as no network is
+for `discover`. The legacy scan below waits for an address too, so its one
+turn is not spent on nothing. **Run**: `test-loopback.sh`, a daemon in a
+network namespace whose loopback is down, which is then brought up, and a
+`discover` that finds it.
 
 **Discovery.** It announces this device to the multicast group 224.0.0.167,
 port 53317, as it starts and every `--interval` seconds after (5 by default),

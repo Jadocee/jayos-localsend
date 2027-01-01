@@ -195,6 +195,10 @@ const UPLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UPLOAD_SILENCE: Duration = Duration::from_secs(60);
 const UPLOAD_ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// How long the daemon waits before it tries the discovery group again, where
+/// there was no network to join it on.
+const GROUP_RETRY: Duration = Duration::from_secs(3);
+
 /// How long `share` offers its files when not told: long enough to read the
 /// address out to somebody across the room, short enough that a share nobody
 /// stopped is not left serving for the rest of the session.
@@ -3693,7 +3697,8 @@ fn inet_socket(kind: libc::c_int, protocol: libc::c_int) -> io::Result<OwnedFd> 
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-/// A UDP socket for the announcement group.
+/// A UDP socket for the announcement group, not yet a member of it where it
+/// is the one that listens (`join_group`).
 ///
 /// SO_REUSEPORT is what lets the LocalSend app and this hold 53317 at the same
 /// time; without it discovery only works when the app is closed.
@@ -3735,17 +3740,17 @@ fn multicast_socket(bind: bool) -> io::Result<UdpSocket> {
             return Err(io::Error::last_os_error());
         }
 
-        let membership = libc::ip_mreq {
-            imr_multiaddr: libc::in_addr { s_addr: u32::from(MULTICAST_GROUP).to_be() },
-            imr_interface: libc::in_addr { s_addr: u32::from(Ipv4Addr::UNSPECIFIED).to_be() },
-        };
-        setsockopt(&owned, libc::IPPROTO_IP, libc::IP_ADD_MEMBERSHIP, &membership)?;
-
         let ttl: libc::c_int = 1;
         setsockopt(&owned, libc::IPPROTO_IP, libc::IP_MULTICAST_TTL, &ttl)?;
 
         Ok(UdpSocket::from(owned))
     }
+}
+
+/// Join the announcement group. The kernel picks the interface by its routes,
+/// so with no network there is none to join on, and it answers ENODEV.
+fn join_group(socket: &UdpSocket) -> io::Result<()> {
+    socket.join_multicast_v4(&MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED)
 }
 
 unsafe fn setsockopt<T>(
@@ -3836,6 +3841,24 @@ fn listen(
 ) -> io::Result<()> {
     let socket = Arc::new(multicast_socket(true)?);
     socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+    // The daemon starts with the shell, which may be before the network does.
+    // It used to end here, its HTTP server with it, and nothing started it
+    // again until the next login. What waiting cannot mend, a socket that
+    // could not be made or bound, has already been answered above.
+    let mut said = false;
+    while let Err(e) = join_group(&socket) {
+        if !forever {
+            return Err(e);
+        }
+        if !said {
+            said = true;
+            eprintln!(
+                "no network to find other devices on yet ({e}), so trying again every {} seconds",
+                GROUP_RETRY.as_secs()
+            );
+        }
+        thread::sleep(GROUP_RETRY);
+    }
     announce(&socket, info);
     let deadline = Instant::now() + timeout;
 
@@ -4102,7 +4125,9 @@ fn cmd_daemon(program: &str, argv: &[String]) -> ExitCode {
                 thread::sleep(interval);
                 // If multicast has produced nothing at all after a while, the
                 // network is probably dropping it; try the legacy method once.
-                if !tried_scan && peers.live().is_empty() && scan {
+                // Not before there is a network to ask, or the once is spent
+                // on nothing.
+                if !tried_scan && scan && peers.live().is_empty() && !local_addresses().is_empty() {
                     tried_scan = true;
                     let peers = Arc::clone(&peers);
                     let info = info.clone();
@@ -4125,7 +4150,7 @@ fn cmd_daemon(program: &str, argv: &[String]) -> ExitCode {
 
     match listen(&peers, &info, true, Duration::ZERO) {
         Ok(()) => emit::success(),
-        Err(e) => emit::failure(format!("could not join the discovery group: {e}")),
+        Err(e) => emit::failure(format!("could not listen for other devices: {e}")),
     }
 }
 
