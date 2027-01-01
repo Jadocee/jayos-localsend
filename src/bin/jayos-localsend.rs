@@ -1858,8 +1858,8 @@ impl Session {
     }
 
     /// Whether a new request from `client_ip` may take this session's place:
-    /// it is the sender this one was granted to, and nothing of this one is
-    /// arriving.
+    /// it is the sender this one was granted to, and this one has stopped. Its
+    /// last upload failed, or nothing of it has arrived for `SESSION_GAP`.
     ///
     /// A phone that lost its Wi-Fi in the middle of a file knows its transfer
     /// is over, and starts another when it is back. Only silence used to end
@@ -1867,8 +1867,21 @@ impl Session {
     /// minutes, by a transfer that was the sender's own. The session cannot
     /// simply end at a failure, since a sender may upload that file again
     /// within it. Anybody else still waits.
-    fn replaceable_by(&self, client_ip: &str) -> bool {
-        self.client_ip == client_ip && lock(&self.progress).uploading.is_empty()
+    ///
+    /// Nothing arriving is not enough by itself. That is also the moment
+    /// between two files of a transfer that is going well, whose next progress
+    /// would write over the question put to the person, and the moment between
+    /// the last file and `received` being written, which would too.
+    fn replaceable_by(&self, client_ip: &str, now: Instant) -> bool {
+        if self.client_ip != client_ip {
+            return false;
+        }
+        let progress = lock(&self.progress);
+        if !progress.uploading.is_empty() || progress.completed.len() >= self.files.len() {
+            return false;
+        }
+        self.failed.load(Ordering::SeqCst)
+            || now.saturating_duration_since(*lock(&self.last_seen)) > SESSION_GAP
     }
 
     /// An upload of it failed: said to the island, and remembered, so that the
@@ -1929,6 +1942,9 @@ impl UploadClaim<'_> {
     /// The file arrived whole: its bytes counted, and the file never taken
     /// again. Whether every file of the session has now arrived.
     fn arrived(self, bytes: u64) -> bool {
+        // Writing a large file out may have taken longer than `SESSION_GAP`,
+        // and the sender has had no answer to send the next one on.
+        self.session.touch();
         let mut progress = lock(&self.session.progress);
         progress.done_bytes += bytes as i64;
         progress.completed.insert(self.file_id.to_string());
@@ -1965,6 +1981,11 @@ fn offered_bytes(files: &Ordered) -> i64 {
 /// and short enough that a phone walking out of range does not take receiving
 /// down until the next login.
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long nothing of a session has to have arrived before a new request from
+/// its own sender may take its place, where no upload of it has failed. Longer
+/// than the gap between one file and the next, in which it is going well.
+const SESSION_GAP: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 struct Server {
@@ -2331,7 +2352,7 @@ fn handle_prepare_upload(
         return respond(writer, 204, None, Outcome::Keep);
     }
 
-    if server.active().is_some_and(|session| !session.replaceable_by(client_ip)) {
+    if server.active().is_some_and(|session| !session.replaceable_by(client_ip, Instant::now())) {
         return respond(writer, 409, Some(&message("Blocked by another session")), Outcome::Keep);
     }
 
@@ -2412,9 +2433,9 @@ fn handle_prepare_upload(
         // refused too. The sender's own earlier session gives way only here,
         // once the person has accepted, so a request they decline costs it
         // nothing.
-        let blocked = current
-            .as_ref()
-            .is_some_and(|s| !s.cancelled() && !s.abandoned(now) && !s.replaceable_by(client_ip));
+        let blocked = current.as_ref().is_some_and(|s| {
+            !s.cancelled() && !s.abandoned(now) && !s.replaceable_by(client_ip, now)
+        });
         if blocked {
             drop(current);
             return respond(
@@ -6133,13 +6154,28 @@ mod tests {
     fn a_sender_may_start_again_over_its_own_session_and_nobody_elses() {
         let mut files = Ordered::default();
         files.push("one".into(), json!({"fileName": "a.txt", "size": 1}));
+        files.push("two".into(), json!({"fileName": "b.txt", "size": 1}));
         let session = Session::new("phone", files, "10.0.0.2").expect("a session");
+        let now = Instant::now();
+        let later = now + SESSION_GAP + Duration::from_secs(5);
+        let phone = |at| session.replaceable_by("10.0.0.2", at);
 
         let upload = session.begin_upload("one").expect("the upload");
-        assert!(!session.replaceable_by("10.0.0.2"), "a file of it is arriving");
+        assert!(!phone(later), "a file of it is arriving");
+        assert!(!upload.arrived(1));
+        assert!(!phone(now), "the next file is on its way");
+        assert!(phone(later), "nothing came of it, and the sender is back");
+        assert!(!session.replaceable_by("10.0.0.9", later), "another device waits");
+
+        let upload = session.begin_upload("two").expect("the upload");
+        session.failed.store(true, Ordering::SeqCst);
+        assert!(!phone(now), "said to have failed, and its handler not yet done");
         drop(upload);
-        assert!(session.replaceable_by("10.0.0.2"), "the upload failed, and the sender is back");
-        assert!(!session.replaceable_by("10.0.0.9"), "another device waits");
+        assert!(phone(now), "the upload failed, and the sender may start again at once");
+
+        let upload = session.begin_upload("two").expect("the same file, tried again");
+        assert!(upload.arrived(1));
+        assert!(!phone(later), "every file has arrived, and that is about to be said");
     }
 
     // ── an upload's limits ───────────────────────────────────────────────────

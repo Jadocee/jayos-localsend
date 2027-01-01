@@ -195,11 +195,14 @@ offered, is deleted and the transfer `failed`, and the next daemon to start
 deletes any `.part` of its own naming left in the download directory that
 nothing holds a lock on. The last file makes the transfer `received`, which
 names the file where there was one. A `cancel` (4.3) ends the session only
-for the address it was granted to, its id compared the same way. A session its sender has left alone for five minutes gives its place up, and
-it gives it up at once to the same address asking again while nothing of it
-is arriving, once the person has accepted: a phone that lost its Wi-Fi in the
-middle of a file was told for five minutes that another transfer was running,
-which was its own. Anybody else still gets 409. A `cancel` after a failure
+for the address it was granted to, its id compared the same way. A session
+its sender has left alone for five minutes gives its place up. To the same
+address asking again it gives it up once its last upload has failed, or once
+nothing of it has arrived for five seconds, and only when the person has
+accepted: a phone that lost its Wi-Fi in the middle of a file was told for
+five minutes that another transfer was running, which was its own. Between
+two files of a transfer that is going well it is not given up, since the next
+one's progress would write over the question. Anybody else still gets 409. A `cancel` after a failure
 ends the session and leaves the state saying `failed`, with its reason. **Run**:
 `test-loopback.sh`, a send refused for its PIN with nothing written,
 accepted with two files and a checksum, a file three chunks long arriving
@@ -210,8 +213,9 @@ refused with no copy kept, and a file id named twice, refused 400 with
 nothing asked; and the unit tests of the names, the depth, the reservation
 racing in eight threads, the cancel's address, an upload's address, session
 and token, the idle session, the PIN's lockout, the bytes offered, a file
-taken once and a file id named twice, refused as a body and over a socket; the two renames, over the names taken,
-eight threads at once and a link; a file arriving, failing and settling; and
+taken once and a file id named twice, refused as a body and over a socket;
+when a sender may start again; the two renames, over the names taken, eight
+threads at once and a link; a file arriving, failing and settling; and
 what a starting daemon removes and leaves. And, with curl sending slowly: a
 file hidden while it arrives, its sender killed and nothing left, that sender
 accepted again at once while another address is refused, a cancel after a
@@ -280,13 +284,14 @@ which is what receiving gives a sender, and five minutes to answer once it has
 them all, since a receiver may be checking a hash. Each answer the protocol defines is
 said as itself: a PIN wanted or wrong, a decline, a peer busy, too many
 tries. It writes state.json as it goes -- `pending` with `direction` `send`,
-`sending` with a percentage, `sent` or `failed` -- and the session to `session`, which `cancel` reads to tell the peer and
-which `send` removes however the transfer ends. One that fails once the peer
+`sending` with a percentage, `sent` or `failed` -- and the session to
+`session`, which `cancel` reads to tell the peer and which `send` removes
+however the transfer ends. One that fails once the peer
 has accepted is `failed`, and the peer is sent a `cancel`, so that it does not
 hold its place for a transfer that is over. **Run**:
 `test-loopback.sh`, between two daemons both ways, and `test-cli.sh`, a peer
-never discovered, one named by a host name, a file that is not there, a peer that does not answer, one that answers every
-upload with an error and one that grants a file it was not offered; and the
+never discovered, one named by a host name, a file that is not there, a peer
+that does not answer, one that answers every upload with an error and one that grants a file it was not offered; and the
 unit tests of an upload slower in all than the silence allowed, which
 arrives, and of a peer that stops reading, over `http` and `https`, which
 ends it.
@@ -559,8 +564,8 @@ defaults and the Android claim, from the protocol's section 1.
 
 ## What has run, and what has only been read
 
-Run, in a container that is not Arch: `cargo test`, 98 cases in the program and 38 in `src/support/`, among them three end to end over a socket on
-loopback and eight with a rustls server on loopback standing in for an https
+Run, in a container that is not Arch: `cargo test`, 98 cases in the program and
+38 in `src/support/`, among them three end to end over a socket on loopback and eight with a rustls server on loopback standing in for an https
 peer; `tests/shell/test-cli.sh`, 122 cases over the built program;
 `tests/shell/test-loopback.sh`, 92 cases, with the daemons in a user, network,
 UTS and PID namespace of their own, laid out for multicast without `ip`;
