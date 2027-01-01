@@ -4567,10 +4567,11 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
         return emit::success_with("peer accepted no files");
     }
 
-    if let Err(e) = store::write_json(
+    let recorded = store::write_json(
         cfg().session_file(),
         &SessionRecord { id: &session_id, peer: &peer, direction: "send" },
-    ) {
+    );
+    if let Err(e) = &recorded {
         debug(format_args!("could not record the session: {e}"));
     }
 
@@ -4583,6 +4584,12 @@ fn cmd_send(program: &str, argv: &[String]) -> ExitCode {
         paths: &paths,
     };
     let result = sending.upload_all(&tokens);
+    // `cancel` takes the session away before it tells the peer, so a session
+    // gone is why the peer stopped this. It says so to the island and to the
+    // peer itself, and `failed` here would write over it.
+    if result.is_err() && recorded.is_ok() && read_own(cfg().session_file()).is_none() {
+        return emit::failure("cancelled");
+    }
     // However it ended, the transfer is over, and there is nothing left for
     // `cancel` to end.
     let _ = fs::remove_file(cfg().session_file());
@@ -4752,6 +4759,10 @@ fn cmd_cancel() -> ExitCode {
         );
     }
 
+    // Taken away before the peer is told, which is how the send it ends knows
+    // that it was cancelled and did not fail.
+    let _ = fs::remove_file(cfg().session_file());
+
     // Best effort: the peer may already have gone, and the local state still
     // has to be cleared. A peer that cannot be reached as it is recorded -- no
     // address, or https with no fingerprint to hold it to -- is not told at
@@ -4761,7 +4772,6 @@ fn cmd_cancel() -> ExitCode {
             let _ = cancel_session(&agent, &target.base, id);
         }
     }
-    let _ = fs::remove_file(cfg().session_file());
 
     set_state(json!({ "state": "cancelled" }));
     emit::success_with("cancelled")
@@ -6162,8 +6172,9 @@ mod tests {
 
         let upload = session.begin_upload("one").expect("the upload");
         assert!(!phone(later), "a file of it is arriving");
+        *lock(&session.last_seen) = now - SESSION_GAP * 2;
         assert!(!upload.arrived(1));
-        assert!(!phone(now), "the next file is on its way");
+        assert!(!phone(now), "slow to write out, and the next file is on its way");
         assert!(phone(later), "nothing came of it, and the sender is back");
         assert!(!session.replaceable_by("10.0.0.9", later), "another device waits");
 

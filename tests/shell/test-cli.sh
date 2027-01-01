@@ -377,6 +377,30 @@ for fault in unknown fails; do
         "$(tail -n 1 "$WORK/fault.log" | cut -d' ' -f1)|$([[ -e "$LS_RUN/session" ]] && echo present || echo absent)"
     release "$LAST_HELD"
 done
+
+# A send ended by `cancel` was not one that failed, whichever of the two
+# writes the state last.
+: > "$WORK/fault.log"
+if hold peer "$WORK/fault.log" waits; then
+    printf '{"peers":[{"alias":"desk","fingerprint":"f3","address":"127.0.0.1","port":%s,"protocol":"http"}],"updated":1}\n' \
+        "$HELD_PORT" > "$LS_RUN/peers.json"
+    (cd "$WORK" && env -i PATH="$PATH" HOME="$HOME_DIR" XDG_RUNTIME_DIR="$RUN" XDG_CONFIG_HOME="$WORK/config" \
+        "$BIN" send desk "$WORK/note.txt" > "$WORK/sent" 2>/dev/null) &
+    SENDING=$!
+    for _ in $(seq 50); do
+        grep -q '/upload ' "$WORK/fault.log" && break
+        sleep 0.1
+    done
+    ST=$(run cancel)
+    wait "$SENDING"
+    SENT=$?
+    check "a send ended by cancel: both say cancelled, and the state does, the peer told once" \
+        "0|cancelled|1|cancelled|cancelled|1" \
+        "$ST|$(jq -r .message "$WORK/out")|$SENT|$(jq -r .error "$WORK/sent")|$(jq -r .state "$LS_RUN/state.json")|$(grep -c '/cancel ' "$WORK/fault.log")"
+    release "$LAST_HELD"
+else
+    skip "a send ended by cancel not exercised: python could not start the receiver"
+fi
 rm -f "$LS_RUN/peers.json"
 
 echo

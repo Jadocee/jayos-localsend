@@ -9,7 +9,7 @@ tests/shell's suites.
     python3 -I net.py hold PORT      bind TCP PORT of 0.0.0.0 without
                                      listening, print it, and hold it until
                                      killed
-    python3 -I net.py peer LOG [unknown | fails]
+    python3 -I net.py peer LOG [unknown | fails | waits]
                                      a receiver on a free TCP port of
                                      127.0.0.1, its port printed, answering
                                      the requests `send` and `cancel` make
@@ -17,7 +17,9 @@ tests/shell's suites.
                                      bytes of its body a line of LOG; with
                                      `unknown` it grants a file nobody
                                      offered, and with `fails` it answers
-                                     every upload with 500
+                                     every upload with 500, and
+                                     with `waits` it does so only once it has
+                                     had a cancel
     python3 -I net.py announce GROUP PORT FINGERPRINT SECONDS [EXPECTED...]
                                      announce a device whose HTTP API nothing
                                      serves, and print, a line of JSON each,
@@ -80,6 +82,7 @@ import signal
 import socket
 import struct
 import sys
+import threading
 import time
 
 SIOCADDRT = 0x890B
@@ -145,6 +148,8 @@ def held(listening, port):
 
 
 def peer(log, fault=None):
+    cancelled = threading.Event()
+
     class Receiver(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
@@ -156,9 +161,13 @@ def peer(log, fault=None):
                 if fault == "unknown":
                     offered = ["never-offered"]
                 self.answer({"sessionId": "stand-in", "files": {f: "token-" + f for f in offered}})
-            elif path.endswith("/upload") and fault == "fails":
+            elif path.endswith("/upload") and fault in ("fails", "waits"):
+                if fault == "waits":
+                    cancelled.wait(20)
                 self.answer({"message": "Unknown error by receiver"}, 500)
             elif path.endswith(("/upload", "/cancel", "/register")):
+                if path.endswith("/cancel"):
+                    cancelled.set()
                 self.answer({})
             else:
                 self.answer({}, 404)
@@ -174,7 +183,7 @@ def peer(log, fault=None):
         def log_message(self, *_):
             pass
 
-    server = http.server.HTTPServer(("127.0.0.1", 0), Receiver)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Receiver)
     print(server.server_address[1], flush=True)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     server.serve_forever()
@@ -255,7 +264,7 @@ def main(argv):
             held(True, 0)
         elif len(argv) == 3 and argv[1] == "hold" and argv[2].isdigit():
             held(False, int(argv[2]))
-        elif len(argv) in (3, 4) and argv[1] == "peer" and argv[3:] in ([], ["unknown"], ["fails"]):
+        elif len(argv) in (3, 4) and argv[1] == "peer" and argv[3:] in ([], ["unknown"], ["fails"], ["waits"]):
             peer(*argv[2:])
         elif len(argv) >= 6 and argv[1] == "announce" and argv[3].isdigit() and argv[5].isdigit():
             announce(argv[2], int(argv[3]), argv[4], int(argv[5]), argv[6:])
@@ -263,7 +272,7 @@ def main(argv):
             flood(argv[2], int(argv[3]), int(argv[4]), int(argv[5]))
         else:
             print(
-                "usage: net.py loopback | listen | hold PORT | peer LOG [unknown | fails]"
+                "usage: net.py loopback | listen | hold PORT | peer LOG [unknown | fails | waits]"
                 " | announce GROUP PORT FINGERPRINT SECONDS [EXPECTED...]"
                 " | flood GROUP PORT COUNT TARGET",
                 file=sys.stderr,
