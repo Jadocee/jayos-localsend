@@ -181,14 +181,26 @@ compared in constant time whatever the other answers, and a
 `Content-Length`, and no more bytes than the file was offered as, and is
 taken once: an upload of a file already under way or arrived is answered
 403, as LocalSend's own server answers it, and one that fails gives its file
-back. It is written under the download directory with its folders kept,
-every component reduced to a safe name and twelve deep at most, beside a
+back. It goes under the download directory with its folders
+kept, every component reduced to a safe name and twelve deep at most, beside a
 file of the same name as `name (1).ext` rather than over it, and refused if
-the path resolves outside the directory. A body short of its size, or one
-whose SHA-256 is not the one offered, is deleted and the transfer `failed`;
-the last file makes it `received`. A `cancel` (4.3) ends the session only
-for the address it was granted to, its id compared the same way. A session
-its sender has left alone for five minutes gives its place up. **Run**:
+the path resolves outside the directory. While it arrives it is
+`.jayos-localsend-<uuid>.part` in the download directory itself, or in its own
+folder where that is another filesystem, and takes its name once every byte
+is on the disk, by a rename that never goes over a file (`renameat2` with
+RENAME_NOREPLACE, or, on a filesystem without it, over an empty file made to
+hold the name). So a file under its own name is a whole one, however the
+daemon ended. A body short of its size, or one whose SHA-256 is not the one
+offered, is deleted and the transfer `failed`, and the next daemon to start
+deletes any `.part` of its own naming left in the download directory that
+nothing holds a lock on. The last file makes the transfer `received`, which
+names the file where there was one. A `cancel` (4.3) ends the session only
+for the address it was granted to, its id compared the same way. A session its sender has left alone for five minutes gives its place up, and
+it gives it up at once to the same address asking again while nothing of it
+is arriving, once the person has accepted: a phone that lost its Wi-Fi in the
+middle of a file was told for five minutes that another transfer was running,
+which was its own. Anybody else still gets 409. A `cancel` after a failure
+ends the session and leaves the state saying `failed`, with its reason. **Run**:
 `test-loopback.sh`, a send refused for its PIN with nothing written,
 accepted with two files and a checksum, a file three chunks long arriving
 byte for byte, the next free name, a decline, and the decision file taken;
@@ -198,9 +210,13 @@ refused with no copy kept, and a file id named twice, refused 400 with
 nothing asked; and the unit tests of the names, the depth, the reservation
 racing in eight threads, the cancel's address, an upload's address, session
 and token, the idle session, the PIN's lockout, the bytes offered, a file
-taken once and a file id named twice, refused as a body and over a socket.
-**Read**: a session abandoned mid-file, and a body cut short, which no suite
-sends.
+taken once and a file id named twice, refused as a body and over a socket; the two renames, over the names taken,
+eight threads at once and a link; a file arriving, failing and settling; and
+what a starting daemon removes and leaves. And, with curl sending slowly: a
+file hidden while it arrives, its sender killed and nothing left, that sender
+accepted again at once while another address is refused, a cancel after a
+failure, and a daemon stopped mid-file and started again. **Read**: a power
+cut, and a filesystem without RENAME_NOREPLACE, whose way is run by itself.
 
 **What it will hold.** Sixty-four connections at once, each read for at most
 sixty seconds idle and written for thirty; sixteen answers to announcements
@@ -492,7 +508,7 @@ its own order. Each state writes some of `contract/state-keys.txt`'s keys:
 |---|---|
 | `pending` | `peer`, `file`, `count`, `bytes` as the daemon asks; `peer`, `direction`, `file`, `count` as `send` waits |
 | `receiving`, `sending` | `peer`, `direction`, `file`, `count`, `percent` |
-| `received` | `peer`, `total`, `dir` |
+| `received` | `peer`, `total`, `dir`, and `file` where the session held one file: the name it really has, as a path within `dir` |
 | `sent` | `peer`, `total` |
 | `declined` | `peer` |
 | `cancelled` | `peer`, from a peer's cancel; none, from `cancel` |
@@ -543,11 +559,10 @@ defaults and the Android claim, from the protocol's section 1.
 
 ## What has run, and what has only been read
 
-Run, in a container that is not Arch: `cargo test`, 93 cases in the program
-and 34 in `src/support/`, among them three end to end over a socket on
+Run, in a container that is not Arch: `cargo test`, 98 cases in the program and 38 in `src/support/`, among them three end to end over a socket on
 loopback and eight with a rustls server on loopback standing in for an https
-peer; `tests/shell/test-cli.sh`, 118 cases over the built program;
-`tests/shell/test-loopback.sh`, 78 cases, with the daemons in a user, network,
+peer; `tests/shell/test-cli.sh`, 122 cases over the built program;
+`tests/shell/test-loopback.sh`, 92 cases, with the daemons in a user, network,
 UTS and PID namespace of their own, laid out for multicast without `ip`;
 `tests/shell/test-packaging.sh` and `tests/shell/test-release.sh`, which
 `docs/RELEASES.md` describes; `packaging/steps.sh build` and `check`, both

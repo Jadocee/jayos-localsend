@@ -482,8 +482,8 @@ check "and both files are in beta's inbox, from its settings' ~/inbox, byte for 
 # The receiver answers the last upload before it records the transfer, so
 # its state is waited for rather than read once.
 if until_true 50 grep -qs '"state": "received"' "$B/state.json"; then
-    check "beta's state says received, from alpha, two files, and where they went" "received|alpha|2|$INBOX" \
-        "$(jq -r '[.state, .peer, .total, .dir] | map(tostring) | join("|")' "$B/state.json")"
+    check "beta's state says received, from alpha, two files, and where they went, naming neither" "received|alpha|2|$INBOX|no" \
+        "$(jq -r '[.state, .peer, .total, .dir, (if has("file") then "yes" else "no" end)] | map(tostring) | join("|")' "$B/state.json")"
 else
     bad "beta's state never said received: $(cat "$B/state.json" 2>&1)"
 fi
@@ -494,6 +494,9 @@ check "and alpha's session, which cancel would end, is gone with the transfer" "
 send_to alpha "$FB" accept "$WORK/note.txt" --pin 2468
 check "the same file again: sent, and kept beside the first under the next free name" "0|same" \
     "$(cat "$WORK/send.status")|$(cmp -s "$WORK/note.txt" "$INBOX/note (1).txt" && echo same)"
+until_true 50 grep -qs '"state": "received"' "$B/state.json"
+check "and beta's state names that one file as it really is, in the directory it names" "received|1|$INBOX|note (1).txt" \
+    "$(jq -r '[.state, .total, .dir, .file] | map(tostring) | join("|")' "$B/state.json")"
 
 # The PIN from a file of alpha's own, which no other account can read, where
 # --pin's is in argv for every account to.
@@ -719,4 +722,76 @@ for device in alpha beta; do
     check "$device's daemon ran to the end, and is stopped by the suite, not by a fault" "running" \
         "$(kill -0 "${PID_OF[$device]}" 2>/dev/null && echo running || { echo stopped; tail -n 3 "$WORK/$device/daemon.err"; })"
 done
+echo
+echo "a receive cut short: by its sender, and by the daemon ending"
+rm -f "${SOLO:?}/port.json"
+start solo --no-scan
+SOLO_IN="$WORK/solo/home/Downloads/LocalSend"
+until_true 50 test -s "$SOLO/port.json"
+API_AT="$(jq -r .port "$SOLO/port.json")/api/localsend/v2"
+head -c 4000000 /dev/zero > "$WORK/four.bin"
+ONE='{"info":{"alias":"curl","fingerprint":"curl"},"files":{"f1":{"id":"f1","fileName":"Trip/four.bin","size":4000000}}}'
+# offer <address>: one file offered to solo and accepted, the grant in
+# $WORK/granted and its status echoed. The address is the one it is sent to,
+# which is also the one it comes from.
+offer() {
+    local offering
+    rm -f "$SOLO/state.json"
+    http "http://$1:$API_AT/prepare-upload" -X POST -H 'Content-Type: application/json' --data "$ONE" > "$WORK/granted.status" &
+    offering=$!
+    until_true 30 grep -qs '"state": "pending"' "$SOLO/state.json" && printf 'accept' > "$SOLO/decision"
+    wait "$offering"
+    cp "$WORK/body" "$WORK/granted"
+    cat "$WORK/granted.status"
+}
+# trickle: the file uploaded slowly, in the background, its pid in TRICKLE.
+trickle() {
+    curl -s --noproxy '*' --limit-rate 400K -o /dev/null -X POST --data-binary "@$WORK/four.bin" \
+        "http://127.0.0.1:$API_AT/upload?sessionId=$(jq -r .sessionId "$WORK/granted")&fileId=f1&token=$(jq -r .files.f1 "$WORK/granted")" &
+    TRICKLE=$!
+}
+# Everything in the download directory that is not a directory, the uuid of a
+# file still arriving left out.
+arrived() { (cd "$SOLO_IN" 2>/dev/null && find . -type f | sed -E 's/-[0-9a-f]{8}-[0-9a-f-]{27}\.part$/-ID.part/' | LC_ALL=C sort | paste -sd'|' -); }
+arriving() { [[ "$(arrived)" == *ID.part* ]] && grep -qs '"state": "receiving"' "$SOLO/state.json"; }
+says() { grep -qs "\"state\": \"$1\"" "$SOLO/state.json"; }
+
+ST=$(offer 127.0.0.1)
+trickle
+until_true 50 arriving
+check "a file arriving is hidden and named as not whole, with nothing under its own name" "200|./.jayos-localsend-ID.part" \
+    "$ST|$(arrived)"
+ST=$(http "http://127.0.0.1:$API_AT/prepare-upload" -X POST -H 'Content-Type: application/json' --data "$ONE")
+check "while it is, another request from its own sender is blocked" "409" "$ST"
+kill "$TRICKLE" 2>/dev/null
+wait "$TRICKLE" 2>/dev/null
+until_true 50 says failed
+check "its sender gone: the state says failed, and nothing of it is left" "failed|" "$(jq -r .state "$SOLO/state.json")|$(arrived)"
+ST=$(http "http://192.0.2.1:$API_AT/prepare-upload" -X POST -H 'Content-Type: application/json' --data "$ONE")
+check "another device is still told to wait" "409" "$ST"
+check "and the sender, trying again at once, is asked about and accepted" "200" "$(offer 127.0.0.1)"
+
+trickle
+until_true 50 arriving
+kill "$TRICKLE" 2>/dev/null
+wait "$TRICKLE" 2>/dev/null
+until_true 50 says failed
+ST=$(http "http://127.0.0.1:$API_AT/cancel?sessionId=$(jq -r .sessionId "$WORK/granted")" -X POST)
+check "a sender that fails and then cancels: the state still says failed" "200|failed" "$ST|$(jq -r .state "$SOLO/state.json")"
+check "and the next device is asked about at once" "200" "$(offer 192.0.2.1)"
+ST=$(http "http://192.0.2.1:$API_AT/cancel?sessionId=$(jq -r .sessionId "$WORK/granted")" -X POST)
+
+ST=$(offer 127.0.0.1)
+trickle
+until_true 50 arriving
+stop solo
+wait "$TRICKLE" 2>/dev/null
+check "the daemon ended in the middle of one: what is left is still named as not whole" "200|./.jayos-localsend-ID.part" \
+    "$ST|$(arrived)"
+start solo --no-scan
+nothing_left() { [[ -z "$(arrived)" ]]; }
+until_true 50 nothing_left
+check "and the next daemon takes it away" "" "$(arrived)"
+stop solo
+
 summary

@@ -85,11 +85,13 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -532,11 +534,13 @@ fn now_secs() -> i64 {
     support::now_unix()
 }
 
+/// A key given as null is one this state has nothing for, and is left out.
 fn set_state(fields: Value) {
     let mut map = match fields {
         Value::Object(m) => m,
         _ => Map::new(),
     };
+    map.retain(|_, value| !value.is_null());
     map.insert("updated".into(), json!(now_secs()));
     // Swallowed rather than propagated: in the Python a failed state write
     // landed inside the upload's `except OSError` and failed the transfer. A
@@ -1217,29 +1221,30 @@ fn safe_relative(name: &str) -> String {
     parts.join("/")
 }
 
-/// Take a free name next to `path`, and TAKE it: the file is created as the
-/// name is chosen, and the open handle comes back with it.
+/// The first free name at or next to `path`, as `take` finds it: `path`, then
+/// `name (1).ext` and on. `take` has to claim a name as it asks for it, and
+/// answer `AlreadyExists` for one that is taken.
 ///
-/// This used to be `unique_path`, which only LOOKED -- `exists()`, then the
-/// caller's `File::create` some syscalls later. A session carries several
-/// files and LocalSend uploads each on its own connection, so the handlers run
-/// at the same time in different threads: two files named `photo.jpg` both saw
-/// the name free, both were handed it, and the second `File::create`
-/// truncated the first one's half-written bytes. Both then reported success
-/// and one photo was gone. Nothing in the transfer looked wrong; the file was
-/// simply not there.
-///
-/// `create_new` is O_EXCL, so the kernel settles it: the loser gets
-/// `AlreadyExists` and moves on to the next number. That also holds against a
-/// second daemon, or anything else writing into the download directory.
-fn reserve_path(path: &Path) -> io::Result<(PathBuf, File)> {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
+/// Claimed, not looked at. This used to be `exists()`, then a create some
+/// syscalls later. A session carries several files and LocalSend uploads each
+/// on its own connection, so the handlers run at the same time in different
+/// threads: two files named `photo.jpg` both saw the name free, both were
+/// handed it, and the second overwrote the first. Both then reported success
+/// and one photo was gone. With a call the kernel settles, the loser moves on
+/// to the next number. That also holds against a second daemon, or anything
+/// else writing into the download directory.
+fn take_free_name(
+    path: &Path,
+    mut take: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    let mut taken = |candidate: PathBuf| match take(&candidate) {
+        Ok(()) => Ok(Some(candidate)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+        Err(e) => Err(e),
+    };
 
-    match opts.open(path) {
-        Ok(file) => return Ok((path.to_path_buf(), file)),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
+    if let Some(found) = taken(path.to_path_buf())? {
+        return Ok(found);
     }
 
     // Python's Path.stem/suffix: ".bashrc" is all stem and no suffix, and
@@ -1251,18 +1256,137 @@ fn reserve_path(path: &Path) -> io::Result<(PathBuf, File)> {
     };
 
     for n in 1..1000 {
-        let candidate = path.with_file_name(format!("{stem} ({n}){suffix}"));
-        match opts.open(&candidate) {
-            Ok(file) => return Ok((candidate, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+        if let Some(found) = taken(path.with_file_name(format!("{stem} ({n}){suffix}")))? {
+            return Ok(found);
         }
     }
 
-    let candidate =
-        path.with_file_name(format!("{stem}-{}{suffix}", &uuid4()?.replace('-', "")[..8]));
-    let file = opts.open(&candidate)?;
-    Ok((candidate, file))
+    let last = path.with_file_name(format!("{stem}-{}{suffix}", &uuid4()?.replace('-', "")[..8]));
+    taken(last)?.ok_or_else(|| io::ErrorKind::AlreadyExists.into())
+}
+
+/// Give `from` the name `to`, or `AlreadyExists` where something has it:
+/// never over a file.
+///
+/// RENAME_NOREPLACE is one call the kernel settles. A filesystem without it
+/// says so, and there the name is taken with an empty file first, which the
+/// rename then goes over.
+fn rename_to_new(from: &Path, to: &Path) -> io::Result<()> {
+    let text = |path: &Path| CString::new(path.as_os_str().as_bytes());
+    let (old, new) = (text(from)?, text(to)?);
+    // SAFETY: both are NUL-terminated strings that outlive the call.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            old.as_ptr(),
+            libc::AT_FDCWD,
+            new.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => rename_over_reserved(from, to),
+        _ => Err(error),
+    }
+}
+
+/// `rename_to_new` where the filesystem has no RENAME_NOREPLACE.
+fn rename_over_reserved(from: &Path, to: &Path) -> io::Result<()> {
+    fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    fs::rename(from, to).inspect_err(|_| {
+        let _ = fs::remove_file(to);
+    })
+}
+
+/// What a file that is still arriving is called: hidden, and `.part`, either
+/// side of a uuid. A name only this program makes, so the ones a daemon left
+/// behind can be told from anybody else's (`remove_leftovers`).
+const PART_PREFIX: &str = ".jayos-localsend-";
+const PART_SUFFIX: &str = ".part";
+
+fn is_part_name(name: &str) -> bool {
+    let id = name.strip_prefix(PART_PREFIX).and_then(|rest| rest.strip_suffix(PART_SUFFIX));
+    id.is_some_and(|id| id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+}
+
+/// A file being received, under a name that says it is not whole. Gone when
+/// this is dropped, unless it was given its own name first.
+///
+/// It used to be written under its own name from the first byte, and a
+/// daemon that ended before the last one -- the shell restarting, LocalSend
+/// switched off, the power going -- left half a video called holiday.mp4 with
+/// nothing to say so.
+#[derive(Debug)]
+struct Partial {
+    path: PathBuf,
+    file: File,
+}
+
+impl Partial {
+    /// A new one for a file that will go into `parent`, which is `root`, the
+    /// download directory, or under it.
+    ///
+    /// In `root` itself wherever a rename can reach `parent` from there, so
+    /// that what a daemon leaves is in one directory and can be found without
+    /// walking everything under it. A folder that is another filesystem is the
+    /// exception, and holds its own.
+    fn new(root: &Path, parent: &Path) -> io::Result<Partial> {
+        use std::os::unix::fs::MetadataExt;
+        let device = |dir: &Path| fs::metadata(dir).map(|meta| meta.dev());
+        let dir = if device(root)? == device(parent)? { root } else { parent };
+        let path = dir.join(format!("{PART_PREFIX}{}{PART_SUFFIX}", uuid4()?));
+        let file = fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        // Held while it is arriving, so that another daemon starting over the
+        // same directory leaves it alone. A filesystem with no locks is one
+        // where that cannot be told, and the file still arrives.
+        let _ = file.try_lock();
+        Ok(Partial { path, file })
+    }
+
+    /// Whole: its bytes on the disk, and then the first free name at or next
+    /// to `wanted`, which comes back.
+    ///
+    /// The bytes first, or a power cut soon after could leave the name over a
+    /// file that is short or empty.
+    fn settle(self, wanted: &Path) -> io::Result<PathBuf> {
+        self.file.sync_data()?;
+        take_free_name(wanted, |candidate| rename_to_new(&self.path, candidate))
+    }
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        // Nothing is there once it has been settled.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Remove the files an earlier daemon ended in the middle of receiving, from
+/// the download directory: a regular file, by this program's own naming, that
+/// nothing is still writing.
+fn remove_leftovers(root: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let ours = entry.file_name().to_str().is_some_and(is_part_name)
+            && entry.file_type().is_ok_and(|kind| kind.is_file());
+        if !ours {
+            continue;
+        }
+        let path = entry.path();
+        let held = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .map(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)));
+        if matches!(held, Ok(false)) {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 /// Resolve a path that does not exist yet.
@@ -1673,6 +1797,8 @@ struct Session {
     total_bytes: i64,
     progress: Mutex<Progress>,
     cancelled: AtomicBool,
+    /// Whether the last upload of it failed, and nothing has been tried since.
+    failed: AtomicBool,
     /// When this session last did anything.
     ///
     /// A session was only ever cleared by its last upload finishing or by an
@@ -1713,6 +1839,7 @@ impl Session {
             total_bytes,
             progress: Mutex::new(Progress::default()),
             cancelled: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             last_seen: Mutex::new(Instant::now()),
         })
     }
@@ -1728,6 +1855,33 @@ impl Session {
     /// Whether the sender has gone quiet for long enough to give the slot up.
     fn abandoned(&self, now: Instant) -> bool {
         now.saturating_duration_since(*lock(&self.last_seen)) > SESSION_IDLE_TIMEOUT
+    }
+
+    /// Whether a new request from `client_ip` may take this session's place:
+    /// it is the sender this one was granted to, and nothing of this one is
+    /// arriving.
+    ///
+    /// A phone that lost its Wi-Fi in the middle of a file knows its transfer
+    /// is over, and starts another when it is back. Only silence used to end
+    /// the session here, so the new one was refused as blocked for five
+    /// minutes, by a transfer that was the sender's own. The session cannot
+    /// simply end at a failure, since a sender may upload that file again
+    /// within it. Anybody else still waits.
+    fn replaceable_by(&self, client_ip: &str) -> bool {
+        self.client_ip == client_ip && lock(&self.progress).uploading.is_empty()
+    }
+
+    /// An upload of it failed: said to the island, and remembered, so that the
+    /// sender's cancel afterwards does not write over the reason.
+    ///
+    /// Not of a session already cancelled, whose end has been said, and whose
+    /// place another may have taken.
+    fn upload_failed(&self, file: &str, error: &str) {
+        if self.cancelled() {
+            return;
+        }
+        self.failed.store(true, Ordering::SeqCst);
+        set_state(json!({ "state": "failed", "peer": self.peer, "file": file, "error": error }));
     }
 
     fn percent(&self, done: i64) -> i64 {
@@ -1755,6 +1909,7 @@ impl Session {
         if progress.completed.contains(file_id) || !progress.uploading.insert(file_id.to_string()) {
             return None;
         }
+        self.failed.store(false, Ordering::SeqCst);
         Some(UploadClaim { session: self, file_id })
     }
 }
@@ -2176,7 +2331,7 @@ fn handle_prepare_upload(
         return respond(writer, 204, None, Outcome::Keep);
     }
 
-    if server.active().is_some() {
+    if server.active().is_some_and(|session| !session.replaceable_by(client_ip)) {
         return respond(writer, 409, Some(&message("Blocked by another session")), Outcome::Keep);
     }
 
@@ -2254,8 +2409,13 @@ fn handle_prepare_upload(
         let mut current = lock(&server.session);
         // Abandoned as well as cancelled: the same window `active` uses, so a
         // slot this check would refuse is one the check above would have
-        // refused too.
-        if current.as_ref().map(|s| !s.cancelled() && !s.abandoned(now)).unwrap_or(false) {
+        // refused too. The sender's own earlier session gives way only here,
+        // once the person has accepted, so a request they decline costs it
+        // nothing.
+        let blocked = current
+            .as_ref()
+            .is_some_and(|s| !s.cancelled() && !s.abandoned(now) && !s.replaceable_by(client_ip));
+        if blocked {
             drop(current);
             return respond(
                 writer,
@@ -2264,7 +2424,9 @@ fn handle_prepare_upload(
                 Outcome::Keep,
             );
         }
-        *current = Some(Arc::clone(&session));
+        if let Some(earlier) = current.replace(Arc::clone(&session)) {
+            earlier.cancelled.store(true, Ordering::SeqCst);
+        }
     }
 
     set_state(json!({
@@ -2367,7 +2529,7 @@ fn handle_upload(
         Some(n) if !n.is_empty() => safe_relative(n),
         _ => safe_relative(&file_id),
     };
-    // The name as offered. reserve_path may add " (1)" to it below, but only
+    // The name as offered. settle may add " (1)" to it below, but only
     // to the last component and only within this same parent, so the check
     // that follows is the same check either way.
     let wanted = cfg().download_dir.join(&name);
@@ -2397,18 +2559,15 @@ fn handle_upload(
     }
 
     // Parent directories for the nested case.
-    if let Some(parent) = wanted.parent() {
-        if let Err(e) = fs::create_dir_all(parent) {
-            set_state(json!({
-                "state": "failed", "peer": session.peer, "file": name, "error": e.to_string(),
-            }));
-            return respond(
-                writer,
-                500,
-                Some(&message("Unknown error by receiver")),
-                close_if_body(req),
-            );
-        }
+    let parent = wanted.parent().unwrap_or(&cfg().download_dir);
+    if let Err(e) = fs::create_dir_all(parent) {
+        session.upload_failed(&name, &e.to_string());
+        return respond(
+            writer,
+            500,
+            Some(&message("Unknown error by receiver")),
+            close_if_body(req),
+        );
     }
 
     let expected = meta.get("sha256").and_then(Value::as_str).map(str::to_string);
@@ -2429,24 +2588,16 @@ fn handle_upload(
     // shown and answered. Spec 4.1 makes `size` mandatory, so a body with
     // nothing offered behind it is refused too rather than left uncapped.
     if length > declared {
-        set_state(json!({
-            "state": "failed",
-            "peer": session.peer,
-            "file": name,
-            "error": format!("offered {declared} bytes and sent {length}"),
-        }));
+        session.upload_failed(&name, &format!("offered {declared} bytes and sent {length}"));
         return respond(writer, 400, Some(&message("Invalid body")), Outcome::Close);
     }
 
-    // The name is claimed here, not merely looked at -- see reserve_path. It
-    // has to come after create_dir_all: O_EXCL on a path whose parent does not
-    // exist is ENOENT, not a free name.
-    let (target, handle) = match reserve_path(&wanted) {
-        Ok(pair) => pair,
+    // After create_dir_all, which makes the download directory where it is
+    // missing. Every way out below that does not settle it takes it away.
+    let mut partial = match Partial::new(&cfg().download_dir, parent) {
+        Ok(partial) => partial,
         Err(e) => {
-            set_state(json!({
-                "state": "failed", "peer": session.peer, "file": name, "error": e.to_string(),
-            }));
+            session.upload_failed(&name, &e.to_string());
             return respond(
                 writer,
                 500,
@@ -2456,12 +2607,10 @@ fn handle_upload(
         }
     };
 
-    match stream_to_disk(reader, &session, handle, &name, length, expected.is_some()) {
+    match stream_to_disk(reader, &session, &mut partial.file, &name, length, expected.is_some()) {
         Err(error) => {
-            let _ = fs::remove_file(&target);
-            set_state(json!({
-                "state": "failed", "peer": session.peer, "file": name, "error": error,
-            }));
+            drop(partial);
+            session.upload_failed(&name, &error);
             respond(writer, 500, Some(&message("Unknown error by receiver")), Outcome::Close)
         }
         Ok(received) => {
@@ -2480,13 +2629,11 @@ fn handle_upload(
             // `size` is the sender's own claim from prepare-upload, so this
             // only compares the sender against itself.
             if received.bytes < declared {
-                let _ = fs::remove_file(&target);
-                set_state(json!({
-                    "state": "failed",
-                    "peer": session.peer,
-                    "file": name,
-                    "error": format!("truncated: {} of {declared} bytes", received.bytes),
-                }));
+                drop(partial);
+                session.upload_failed(
+                    &name,
+                    &format!("truncated: {} of {declared} bytes", received.bytes),
+                );
                 return respond(
                     writer,
                     500,
@@ -2497,32 +2644,47 @@ fn handle_upload(
 
             if let (Some(digest), Some(expected)) = (received.digest, expected) {
                 if digest != expected {
-                    let _ = fs::remove_file(&target);
+                    drop(partial);
                     // Said out loud. Without this the last thing written to
                     // state.json was "receiving 98%", so a transfer that
                     // arrived corrupted and was deleted looked on screen
                     // exactly like one that had stalled -- and five minutes
                     // later the island cleared it as stale, with nothing ever
                     // having reported a failure.
-                    set_state(json!({
-                        "state": "failed",
-                        "peer": session.peer,
-                        "file": name,
-                        "error": "checksum mismatch, so the file was discarded",
-                    }));
+                    session.upload_failed(&name, "checksum mismatch, so the file was discarded");
                     return respond(writer, 422, Some(&message("Checksum mismatch")), outcome);
                 }
             }
+
+            let target = match partial.settle(&wanted) {
+                Ok(target) => target,
+                Err(e) => {
+                    session.upload_failed(&name, &e.to_string());
+                    return respond(
+                        writer,
+                        500,
+                        Some(&message("Unknown error by receiver")),
+                        outcome,
+                    );
+                }
+            };
 
             let finished = claim.arrived(received.bytes);
 
             let outcome = respond(writer, 200, None, outcome);
 
             if finished {
+                // Where a session held one file, the name it really has: an
+                // offered name already taken was given a number, and opening
+                // the offered one would open the older file.
+                let only = (session.files.len() == 1)
+                    .then(|| target.strip_prefix(&cfg().download_dir).unwrap_or(&target))
+                    .map(|path| path.to_string_lossy());
                 set_state(json!({
                     "state": "received",
                     "peer": session.peer,
                     "total": session.files.len(),
+                    "file": only,
                     "dir": cfg().download_dir.to_string_lossy(),
                 }));
                 let mut current = lock(&server.session);
@@ -2540,15 +2702,11 @@ struct Received {
     digest: Option<String>,
 }
 
-/// The body of an upload, written to `target` as it arrives.
+/// The body of an upload, written to `file` as it arrives.
 fn stream_to_disk(
     reader: &mut BufReader<TcpStream>,
     session: &Session,
-    // Taken by value: the handle reserve_path opened, so the bytes go into the
-    // name that was CLAIMED. Reopening the path here would hand the race back
-    // -- another handler could have taken it between the two calls -- and
-    // there is nothing this needs the path for besides writing.
-    mut file: File,
+    file: &mut File,
     name: &str,
     length: u64,
     checksum: bool,
@@ -2668,7 +2826,11 @@ fn handle_cancel(
 
     if let Some(session) = session.filter(|s| cancel_authorised(s, &session_id, client_ip)) {
         session.cancelled.store(true, Ordering::SeqCst);
-        set_state(json!({ "state": "cancelled", "peer": session.peer }));
+        // A sender whose upload failed cancels what is left of its session.
+        // The failure is what the person needs to read, so it stays.
+        if !session.failed.load(Ordering::SeqCst) {
+            set_state(json!({ "state": "cancelled", "peer": session.peer }));
+        }
         *lock(&server.session) = None;
     }
     respond(writer, 200, None, close_if_body(req))
@@ -4071,6 +4233,13 @@ fn cmd_daemon(program: &str, argv: &[String]) -> ExitCode {
         return refused;
     }
     let peers = Arc::new(Peers::new(opts.stale));
+
+    // In a thread of its own: a download directory on a share that is not
+    // there yet would hold the daemon up. What arrives meanwhile is safe from
+    // it (`Partial::new`).
+    let _ = thread::Builder::new()
+        .name("localsend-leftovers".into())
+        .spawn(|| remove_leftovers(&cfg().download_dir));
 
     let port = match bind_api() {
         None => {
@@ -5960,6 +6129,19 @@ mod tests {
         assert!(!session.abandoned(touched + SESSION_IDLE_TIMEOUT - Duration::from_secs(1)));
     }
 
+    #[test]
+    fn a_sender_may_start_again_over_its_own_session_and_nobody_elses() {
+        let mut files = Ordered::default();
+        files.push("one".into(), json!({"fileName": "a.txt", "size": 1}));
+        let session = Session::new("phone", files, "10.0.0.2").expect("a session");
+
+        let upload = session.begin_upload("one").expect("the upload");
+        assert!(!session.replaceable_by("10.0.0.2"), "a file of it is arriving");
+        drop(upload);
+        assert!(session.replaceable_by("10.0.0.2"), "the upload failed, and the sender is back");
+        assert!(!session.replaceable_by("10.0.0.9"), "another device waits");
+    }
+
     // ── an upload's limits ───────────────────────────────────────────────────
 
     /// A receiver that reads an upload `chunk` bytes at a time with `pause`
@@ -6829,72 +7011,136 @@ mod tests {
         assert!(!truthy(None));
     }
 
+    /// Both ways a received file is given its name, the second being the
+    /// first's where the filesystem has no RENAME_NOREPLACE.
+    const RENAMES: [fn(&Path, &Path) -> io::Result<()>; 2] = [rename_to_new, rename_over_reserved];
+
     #[test]
-    fn reserve_path_takes_a_free_name_and_numbers_the_rest() {
-        let dir = std::env::temp_dir().join(format!("qs-localsend-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::create_dir_all(&dir);
-        let target = dir.join("file.txt");
+    fn a_received_file_takes_a_free_name_and_never_anothers() {
+        for (n, rename) in RENAMES.into_iter().enumerate() {
+            let dir = scratch(&format!("names-{n}"));
+            let settle = |bytes: &str, wanted: &str| {
+                let from = dir.join("arriving");
+                fs::write(&from, bytes).expect("writes");
+                let path =
+                    take_free_name(&dir.join(wanted), |to| rename(&from, to)).expect("a name");
+                assert!(!from.exists(), "renamed, not copied");
+                (path.file_name().unwrap_or_default().to_string_lossy().into_owned(), path)
+            };
+            assert_eq!(settle("one", "file.txt").0, "file.txt");
+            assert_eq!(settle("two", "file.txt").0, "file (1).txt");
+            assert_eq!(settle("three", "file.txt").0, "file (2).txt");
+            assert_eq!(fs::read_to_string(dir.join("file.txt")).expect("the first"), "one");
+            assert_eq!(fs::read_to_string(dir.join("file (1).txt")).expect("the second"), "two");
 
-        // The name it was asked for, and the file now exists: the reservation
-        // is the creation, which is the whole point.
-        let (first, _handle) = reserve_path(&target).expect("a free name");
-        assert_eq!(first, target);
-        assert!(target.exists());
+            // A dotfile has no suffix to preserve, as Path.suffix said.
+            assert_eq!(settle("dot", ".bashrc").0, ".bashrc");
+            assert_eq!(settle("dot", ".bashrc").0, ".bashrc (1)");
 
-        let (second, _handle) = reserve_path(&target).expect("the next number");
-        assert_eq!(second, dir.join("file (1).txt"));
+            // A link is a name taken, wherever it leads.
+            std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("link.txt")).expect("a link");
+            assert_eq!(settle("four", "link.txt").0, "link (1).txt");
 
-        let (third, _handle) = reserve_path(&target).expect("and the next");
-        assert_eq!(third, dir.join("file (2).txt"));
-
-        // A dotfile has no suffix to preserve, as Path.suffix said.
-        let dotfile = dir.join(".bashrc");
-        let (dot, _handle) = reserve_path(&dotfile).expect("a free dotfile");
-        assert_eq!(dot, dotfile);
-        let (dot_again, _handle) = reserve_path(&dotfile).expect("the next dotfile");
-        assert_eq!(dot_again, dir.join(".bashrc (1)"));
-
-        let _ = fs::remove_dir_all(&dir);
+            let gone = rename(&dir.join("not-there"), &dir.join("new.txt"));
+            assert!(gone.is_err() && !dir.join("new.txt").exists(), "nothing left of a failure");
+        }
     }
 
     #[test]
-    fn reserve_path_hands_two_threads_two_different_files() {
+    fn eight_files_of_one_name_settling_at_once_are_eight_files() {
         // The race the old check-then-create lost. Every thread asks for the
         // same name at the same time; each must come away with its own, and
-        // the bytes each writes must still be there at the end -- a name
-        // handed out twice shows up here as a file holding somebody else's
-        // marker, or as fewer files than threads.
-        let dir = std::env::temp_dir().join(format!("qs-localsend-race-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::create_dir_all(&dir);
-        let target = Arc::new(dir.join("photo.jpg"));
+        // the bytes each wrote must still be there at the end.
+        for (n, rename) in RENAMES.into_iter().enumerate() {
+            let dir = scratch(&format!("race-{n}"));
+            let root = dir.path().to_path_buf();
+            let start = Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8u8)
+                .map(|id| {
+                    let (root, start) = (root.clone(), Arc::clone(&start));
+                    thread::spawn(move || {
+                        let from = root.join(format!("arriving-{id}"));
+                        fs::write(&from, [id]).expect("writes");
+                        start.wait();
+                        take_free_name(&root.join("photo.jpg"), |to| rename(&from, to))
+                            .expect("a name of its own")
+                    })
+                })
+                .collect();
+            let mut taken: Vec<PathBuf> =
+                handles.into_iter().map(|h| h.join().expect("no panic")).collect();
+            taken.sort();
+            taken.dedup();
+            assert_eq!(taken.len(), 8, "eight threads, eight distinct names");
 
-        let start = Arc::new(std::sync::Barrier::new(8));
-        let mut handles = Vec::new();
-        for id in 0..8u8 {
-            let target = Arc::clone(&target);
-            let start = Arc::clone(&start);
-            handles.push(thread::spawn(move || {
-                start.wait();
-                let (path, mut file) = reserve_path(&target).expect("a name of its own");
-                file.write_all(&[id]).expect("writes");
-                path
-            }));
+            let mut markers: Vec<u8> =
+                taken.iter().map(|p| fs::read(p).expect("still there")[0]).collect();
+            markers.sort();
+            assert_eq!(markers, (0..8u8).collect::<Vec<_>>(), "nobody overwrote anybody");
         }
+    }
 
-        let mut taken: Vec<PathBuf> =
-            handles.into_iter().map(|h| h.join().expect("no panic")).collect();
-        taken.sort();
-        taken.dedup();
-        assert_eq!(taken.len(), 8, "eight threads, eight distinct names");
+    /// What is in `dir`, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("the directory")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
 
-        let mut markers: Vec<u8> =
-            taken.iter().map(|p| fs::read(p).expect("still there")[0]).collect();
-        markers.sort();
-        assert_eq!(markers, (0..8u8).collect::<Vec<_>>(), "nobody overwrote anybody");
+    #[test]
+    fn a_file_arriving_is_hidden_until_it_is_whole_and_gone_where_it_fails() {
+        let dir = scratch("partial");
+        let inside = dir.join("Trip");
+        fs::create_dir_all(&inside).expect("a folder");
 
-        let _ = fs::remove_dir_all(&dir);
+        let mut partial = Partial::new(&dir, &inside).expect("a partial");
+        partial.file.write_all(b"half").expect("writes");
+        let names = names_in(&dir);
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(is_part_name(&names[0]), "said not to be whole: {names:?}");
+        assert!(names_in(&inside).is_empty(), "and nothing under its own name");
+        drop(partial);
+        assert_eq!(names_in(&dir), ["Trip"], "a failure leaves nothing");
+
+        let mut partial = Partial::new(&dir, &inside).expect("a partial");
+        partial.file.write_all(b"whole").expect("writes");
+        let path = partial.settle(&inside.join("a.txt")).expect("its name");
+        assert_eq!(path, inside.join("a.txt"));
+        assert_eq!(fs::read(&path).expect("the file"), b"whole");
+        assert_eq!(names_in(&dir), ["Trip"]);
+    }
+
+    #[test]
+    fn a_daemon_starting_removes_what_an_earlier_one_left_and_nothing_else() {
+        let dir = scratch("leftovers");
+        let id = "0123abcd-0123-4abc-8abc-0123456789ab";
+        let left = format!("{PART_PREFIX}{id}{PART_SUFFIX}");
+        let others = [
+            format!("{PART_PREFIX}notes{PART_SUFFIX}"),
+            format!("{PART_PREFIX}{id}.txt"),
+            format!("{id}{PART_SUFFIX}"),
+            "film.mkv.part".to_string(),
+        ];
+        for name in others.iter().chain([&left]) {
+            fs::write(dir.join(name), b"x").expect("writes");
+        }
+        // A link by that name, whose target is somebody's file.
+        let link = format!("{PART_PREFIX}{}{PART_SUFFIX}", id.replace('0', "1"));
+        std::os::unix::fs::symlink(dir.join("film.mkv.part"), dir.join(&link)).expect("a link");
+        // And one still arriving, in another daemon.
+        let arriving = Partial::new(&dir, &dir).expect("a partial");
+
+        remove_leftovers(&dir);
+
+        let mut expected = others.to_vec();
+        expected.push(link);
+        expected.push(arriving.path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        expected.sort();
+        assert_eq!(names_in(&dir), expected);
     }
 
     #[test]
